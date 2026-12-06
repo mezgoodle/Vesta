@@ -359,19 +359,19 @@ class TestAgentThinkingBudget:
 
         weather = create_weather_agent(tools=[], model="gemini-3.5-flash-lite", thinking_budget=0)
         assert weather.generate_content_config is not None
-        assert weather.generate_content_config.thinking_config.thinking_level == ThinkingLevel.LOW
+        assert weather.generate_content_config.thinking_config.thinking_level == ThinkingLevel.MINIMAL
 
         secretary = create_secretary_agent(tools=[], model="gemini-3.5-flash-lite", thinking_budget=0)
         assert secretary.generate_content_config is not None
-        assert secretary.generate_content_config.thinking_config.thinking_level == ThinkingLevel.LOW
+        assert secretary.generate_content_config.thinking_config.thinking_level == ThinkingLevel.MINIMAL
 
         knowledge = create_knowledge_agent(tools=[], model="gemini-3.5-flash-lite", thinking_budget=0)
         assert knowledge.generate_content_config is not None
-        assert knowledge.generate_content_config.thinking_config.thinking_level == ThinkingLevel.LOW
+        assert knowledge.generate_content_config.thinking_config.thinking_level == ThinkingLevel.MINIMAL
 
         summary = create_summary_agent(model="gemini-3.5-flash-lite", thinking_budget=0)
         assert summary.generate_content_config is not None
-        assert summary.generate_content_config.thinking_config.thinking_level == ThinkingLevel.LOW
+        assert summary.generate_content_config.thinking_config.thinking_level == ThinkingLevel.MINIMAL
 
         root = create_root_agent(
             sub_agents=[weather, secretary, knowledge],
@@ -380,7 +380,31 @@ class TestAgentThinkingBudget:
             thinking_budget=0,
         )
         assert root.generate_content_config is not None
-        assert root.generate_content_config.thinking_config.thinking_level == ThinkingLevel.LOW
+        assert root.generate_content_config.thinking_config.thinking_level == ThinkingLevel.MINIMAL
+
+    def test_gemini_3_positive_and_pro_thinking_levels(self):
+        from app.agents.common import build_thinking_config
+        from google.genai.types import ThinkingLevel
+
+        assert build_thinking_config("gemini-3.5-flash-lite", 1024).thinking_level == ThinkingLevel.LOW
+        assert build_thinking_config("gemini-3.5-flash-lite", 4096).thinking_level == ThinkingLevel.MEDIUM
+        assert build_thinking_config("gemini-3.5-flash-lite", 16384).thinking_level == ThinkingLevel.HIGH
+        assert build_thinking_config("gemini-3.5-flash-lite", -1) is None
+
+        # Non-flash Gemini 3 models fall back to LOW instead of MINIMAL
+        assert build_thinking_config("gemini-3-pro", 0).thinking_level == ThinkingLevel.LOW
+        assert build_thinking_config("gemini-3-pro", 4096).thinking_level == ThinkingLevel.LOW
+        assert build_thinking_config("gemini-3-pro", 16384).thinking_level == ThinkingLevel.HIGH
+
+    def test_gemini_2_5_pro_zero_budget_omitted(self):
+        from app.agents.common import build_agent_generate_content_config, build_thinking_config
+
+        assert build_thinking_config("gemini-2.5-pro", 0) is None
+        assert build_agent_generate_content_config("gemini-2.5-pro", 0) is None
+
+        cfg = build_thinking_config("gemini-2.5-pro", 1024)
+        assert cfg is not None
+        assert cfg.thinking_budget == 1024
 
     def test_agents_no_budget_returns_none(self):
         from app.agents.common import build_agent_generate_content_config
