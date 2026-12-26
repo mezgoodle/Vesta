@@ -1,12 +1,13 @@
 """
 ADK integration service — replaces the monolithic ``LLMService``.
 
-This service orchestrates the multi-agent system by:
-1. Creating per-request tool closures bound to ``user_id`` / ``db``.
-2. Building the agent hierarchy (root → weather + calendar + knowledge).
+This service orchestrates Vesta's unified single-agent system by:
+1. Resolving the multi-provider ADK model chain (Cerebras -> Groq -> Gemini)
+   via ``FallbackModel`` + ``LiteLlm`` / ``ConfiguredGemini``.
+2. Creating per-request tool closures bound to ``user_id`` / ``db`` and
+   attaching all 13 tools directly to ``VestaRootAgent``.
 3. Running the root agent via ADK's ``InMemoryRunner``.
-4. Extracting the final text response from ADK events.
-5. Logging tool calls and agent delegations to GCP.
+4. Extracting the final text response and logging tool calls & token usage to GCP.
 
 The ``generate_session_summary`` method uses a standalone ``SummaryAgent``
 for rolling conversation summaries (invoked by background tasks).
@@ -14,7 +15,6 @@ for rolling conversation summaries (invoked by background tasks).
 
 import datetime
 import logging
-import os
 from typing import TYPE_CHECKING
 from zoneinfo import ZoneInfo
 
@@ -23,15 +23,18 @@ from google.adk.runners import InMemoryRunner
 from google.genai import types
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.agents.knowledge_agent import create_knowledge_agent
+from app.agents.common import (
+    _clean_setting_str,
+    build_adk_model,
+    resolve_model_candidates,
+)
 from app.agents.root_agent import create_root_agent
-from app.agents.secretary_agent import create_secretary_agent
 from app.agents.summary_agent import create_summary_agent
-from app.agents.weather_agent import create_weather_agent
 from app.core.config import settings
 from app.services.gemini_tools import (
     build_personalized_prompt,
     create_tools,
+    flatten_tools,
 )
 
 if TYPE_CHECKING:
@@ -43,27 +46,57 @@ logger = logging.getLogger(__name__)
 _ADK_APP_NAME = "vesta"
 
 
+def _safe_int(val: object) -> int:
+    """Extract an integer token count safely (ignoring bools and MagicMocks)."""
+    return val if isinstance(val, int) and not isinstance(val, bool) else 0
+
+
 class ADKService:
-    """Service for interacting with the Vesta multi-agent system via Google ADK."""
+    """Service for interacting with the Vesta single-agent system via Google ADK."""
 
     def __init__(self) -> None:
         """
-        Initialize the ADK Service.
+        Initialize the ADK Service with multi-provider fallback support.
 
         Raises:
-            ValueError: If GOOGLE_API_KEY or GOOGLE_MODEL_NAME is not set.
+            ValueError: If no LLM provider credentials are configured.
         """
-        if not settings.GOOGLE_API_KEY:
-            raise ValueError("GOOGLE_API_KEY is not set")
-        if not settings.GOOGLE_MODEL_NAME:
-            raise ValueError("GOOGLE_MODEL_NAME is not set")
+        raw_budget = getattr(settings, "GEMINI_THINKING_BUDGET", 0)
+        self.thinking_budget = (
+            raw_budget
+            if isinstance(raw_budget, int) and not isinstance(raw_budget, bool)
+            else 0
+        )
 
-        self.model = settings.GOOGLE_MODEL_NAME
-        self.thinking_budget = settings.GEMINI_THINKING_BUDGET
+        raw_timeout = getattr(settings, "LLM_REQUEST_TIMEOUT_SECONDS", 25.0)
+        timeout = (
+            float(raw_timeout)
+            if isinstance(raw_timeout, (int, float))
+            and not isinstance(raw_timeout, bool)
+            else 25.0
+        )
 
-        # ADK reads the API key from the GOOGLE_API_KEY env var.
-        # Vesta loads it via pydantic Settings, so we bridge the two.
-        os.environ.setdefault("GOOGLE_API_KEY", settings.GOOGLE_API_KEY)
+        self.model_candidates = resolve_model_candidates(settings)
+        self.model = self.model_candidates[0]
+        self.adk_model = build_adk_model(
+            self.model_candidates,
+            thinking_budget=self.thinking_budget,
+            timeout=timeout,
+        )
+
+        summary_override = _clean_setting_str(
+            getattr(settings, "LLM_SUMMARY_MODEL", "")
+        )
+        summary_candidates = (
+            resolve_model_candidates(settings, override_primary=summary_override)
+            if summary_override
+            else self.model_candidates
+        )
+        self.summary_adk_model = build_adk_model(
+            summary_candidates,
+            thinking_budget=self.thinking_budget,
+            timeout=timeout,
+        )
 
     # ------------------------------------------------------------------ #
     # Main chat flow                                                      #
@@ -78,19 +111,19 @@ class ADKService:
         session_summary: str | None = None,
     ) -> str:
         """
-        Process a chat message through the multi-agent system.
+        Process a chat message through the unified single-agent system.
 
         Steps:
             1. Create request-scoped tools (bound to ``user_id`` / ``db``).
-            2. Build agent hierarchy (root → weather, calendar, knowledge).
+            2. Flatten all tool groups and attach directly to ``VestaRootAgent``.
             3. Convert DB history to ADK-compatible content.
             4. Create an ephemeral ADK session and runner.
-            5. Run the root agent and collect events.
+            5. Run the root agent and collect events + token usage.
             6. Extract and return the final text response.
 
         Args:
             user_text: The user's message.
-            history_records: List of ChatHistory DB records (oldest → newest).
+            history_records: List of ChatHistory DB records (oldest -> newest).
             user_id: The authenticated user's ID.
             db: Database session.
             session_summary: Optional rolling summary of the conversation.
@@ -102,36 +135,16 @@ class ADKService:
             Exception: If the agent invocation fails.
         """
         try:
-            # 1. Create tools bound to this request's context
+            # 1. Create tools bound to this request's context and flatten them
             tool_groups = create_tools(user_id=user_id, db=db)
+            all_tools = flatten_tools(tool_groups)
 
-            # Calculate current time for Europe/Kyiv timezone to pass to sub-agents
+            # Calculate current time for Europe/Kyiv timezone
             tz = ZoneInfo("Europe/Kyiv")
             now = datetime.datetime.now(tz)
             current_time_str = now.strftime("%Y-%m-%d %H:%M (%A)")
 
-            # 2. Build agent hierarchy
-            weather = create_weather_agent(
-                tools=tool_groups["weather"],
-                model=self.model,
-                current_time_str=current_time_str,
-                thinking_budget=self.thinking_budget,
-            )
-            knowledge = create_knowledge_agent(
-                tools=tool_groups["knowledge"],
-                model=self.model,
-                current_time_str=current_time_str,
-                thinking_budget=self.thinking_budget,
-            )
-            secretary = create_secretary_agent(
-                tools=tool_groups["calendar"]
-                + tool_groups["email"]
-                + tool_groups.get("tasks", []),
-                model=self.model,
-                current_time_str=current_time_str,
-                thinking_budget=self.thinking_budget,
-            )
-
+            # 2. Build unified single-agent prompt and root agent
             system_instruction = await build_personalized_prompt(
                 db=db,
                 user_id=user_id,
@@ -140,10 +153,9 @@ class ADKService:
             )
 
             root_agent = create_root_agent(
-                sub_agents=[weather, knowledge, secretary],
                 system_instruction=system_instruction,
-                model=self.model,
-                tools=tool_groups.get("memory"),
+                model=self.adk_model,
+                tools=all_tools,
                 thinking_budget=self.thinking_budget,
             )
 
@@ -179,26 +191,49 @@ class ADKService:
 
             # 5. Run the root agent with the new user message
             final_response = ""
+            prompt_tokens = 0
+            completion_tokens = 0
+            total_tokens = 0
+            tool_calls_count = 0
+            resolved_model = self.model
+
             new_content = types.Content(
                 role="user",
                 parts=[types.Part(text=user_text)],
             )
 
-            sub_agent_names = {a.name for a in root_agent.sub_agents}
+            sub_agent_names = {
+                a.name for a in getattr(root_agent, "sub_agents", []) or []
+            }
 
             async for event in runner.run_async(
                 user_id=adk_user_id,
                 session_id=session.id,
                 new_message=new_content,
             ):
-                # Log agent delegations (only known sub-agents)
+                # Log agent delegations if any sub-agents exist
                 if event.author and event.author in sub_agent_names:
                     self._log_agent_delegation(event.author)
+
+                # Track resolved model version and token usage metadata
+                event_model = getattr(event, "model_version", None)
+                if isinstance(event_model, str) and event_model:
+                    resolved_model = event_model
+
+                usage = getattr(event, "usage_metadata", None)
+                if usage is not None:
+                    p_tok = _safe_int(getattr(usage, "prompt_token_count", 0))
+                    c_tok = _safe_int(getattr(usage, "candidates_token_count", 0))
+                    t_tok = _safe_int(getattr(usage, "total_token_count", 0))
+                    prompt_tokens += p_tok
+                    completion_tokens += c_tok
+                    total_tokens += t_tok or (p_tok + c_tok)
 
                 # Log tool calls if present
                 if event.content and event.content.parts:
                     for part in event.content.parts:
                         if hasattr(part, "function_call") and part.function_call:
+                            tool_calls_count += 1
                             self._log_function_call(part.function_call)
 
                 # Capture the final text response
@@ -210,6 +245,15 @@ class ADKService:
                     ]
                     if text_parts:
                         final_response = "\n".join(text_parts)
+
+            self._log_llm_usage(
+                operation="process_chat",
+                resolved_model=resolved_model,
+                prompt_tokens=prompt_tokens,
+                completion_tokens=completion_tokens,
+                total_tokens=total_tokens,
+                tool_calls_count=tool_calls_count,
+            )
 
             if final_response:
                 return final_response
@@ -260,7 +304,7 @@ class ADKService:
 
         try:
             summary_agent = create_summary_agent(
-                model=self.model,
+                model=self.summary_adk_model,
                 thinking_budget=self.thinking_budget,
             )
             runner = InMemoryRunner(
@@ -279,11 +323,29 @@ class ADKService:
             )
 
             final_response = ""
+            prompt_tokens = 0
+            completion_tokens = 0
+            total_tokens = 0
+            resolved_model = self.model
+
             async for event in runner.run_async(
                 user_id="system-summary",
                 session_id=session.id,
                 new_message=new_content,
             ):
+                event_model = getattr(event, "model_version", None)
+                if isinstance(event_model, str) and event_model:
+                    resolved_model = event_model
+
+                usage = getattr(event, "usage_metadata", None)
+                if usage is not None:
+                    p_tok = _safe_int(getattr(usage, "prompt_token_count", 0))
+                    c_tok = _safe_int(getattr(usage, "candidates_token_count", 0))
+                    t_tok = _safe_int(getattr(usage, "total_token_count", 0))
+                    prompt_tokens += p_tok
+                    completion_tokens += c_tok
+                    total_tokens += t_tok or (p_tok + c_tok)
+
                 if event.is_final_response() and event.content and event.content.parts:
                     text_parts = [
                         p.text
@@ -292,6 +354,15 @@ class ADKService:
                     ]
                     if text_parts:
                         final_response = "\n".join(text_parts)
+
+            self._log_llm_usage(
+                operation="session_summary",
+                resolved_model=resolved_model,
+                prompt_tokens=prompt_tokens,
+                completion_tokens=completion_tokens,
+                total_tokens=total_tokens,
+                tool_calls_count=0,
+            )
 
             return final_response or fallback_summary
 
@@ -313,8 +384,8 @@ class ADKService:
         Convert DB chat history to Gemini Content format.
 
         Maps:
-        - DB role "model" → Gemini role "model"
-        - DB role "user"  → Gemini role "user"
+        - DB role "model" -> Gemini role "model"
+        - DB role "user"  -> Gemini role "user"
 
         Args:
             history_records: List of ChatHistory DB records.
@@ -357,6 +428,31 @@ class ADKService:
                 "json_fields": {
                     "event": "adk_delegation",
                     "delegated_to": agent_name,
+                }
+            },
+        )
+
+    def _log_llm_usage(
+        self,
+        operation: str,
+        resolved_model: str,
+        prompt_tokens: int,
+        completion_tokens: int,
+        total_tokens: int,
+        tool_calls_count: int,
+    ) -> None:
+        """Log structured LLM token usage statistics to GCP."""
+        logger.info(
+            "ADK LLM usage",
+            extra={
+                "json_fields": {
+                    "event": "adk_llm_usage",
+                    "operation": operation,
+                    "model": resolved_model,
+                    "prompt_tokens": prompt_tokens,
+                    "completion_tokens": completion_tokens,
+                    "total_tokens": total_tokens,
+                    "tool_calls_count": tool_calls_count,
                 }
             },
         )

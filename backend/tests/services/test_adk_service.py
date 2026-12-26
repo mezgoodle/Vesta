@@ -1,9 +1,20 @@
-"""Tests for the ADK integration service (adk_service.py)."""
+"""Tests for the ADK integration service (adk_service.py) and model resolution."""
 
 from unittest.mock import AsyncMock, MagicMock, patch
 
+from google.adk.models import FallbackModel
+from google.adk.models.lite_llm import LiteLlm
+from google.genai.types import ThinkingLevel
 import pytest
 
+from app.agents.common import (
+    ConfiguredGemini,
+    build_adk_model,
+    build_agent_generate_content_config,
+    build_thinking_config,
+    is_gemini_model_name,
+    resolve_model_candidates,
+)
 from app.models.chat import ChatHistory
 from app.services.adk_service import ADKService
 
@@ -14,12 +25,27 @@ def mock_settings():
         mock_s.GOOGLE_API_KEY = "test-key"
         mock_s.GOOGLE_MODEL_NAME = "gemini-test"
         mock_s.GEMINI_THINKING_BUDGET = 0
+        mock_s.CEREBRAS_API_KEY = ""
+        mock_s.GROQ_API_KEY = ""
+        mock_s.OPENROUTER_API_KEY = ""
+        mock_s.OPENAI_API_KEY = "test-key"
+        mock_s.LLM_PRIMARY_MODEL = ""
+        mock_s.LLM_FALLBACK_MODELS = ""
+        mock_s.LLM_SUMMARY_MODEL = ""
+        mock_s.LLM_REQUEST_TIMEOUT_SECONDS = 25.0
         mock_s.SYSTEM_INSTRUCTION = "You are Vesta."
         yield mock_s
 
 
 @pytest.fixture
-def adk_svc(mock_settings):
+def adk_svc(mock_settings, monkeypatch):
+    for env_key in (
+        "CEREBRAS_API_KEY",
+        "GROQ_API_KEY",
+        "OPENROUTER_API_KEY",
+        "GOOGLE_API_KEY",
+    ):
+        monkeypatch.delenv(env_key, raising=False)
     return ADKService()
 
 
@@ -30,7 +56,6 @@ def _make_runner_mock(events_to_yield):
     """
     mock_runner = MagicMock()
 
-    # session_service.create_session returns a mock session
     mock_session = MagicMock()
     mock_session.id = "test-session-id"
     mock_session.events = []
@@ -47,6 +72,24 @@ def _make_runner_mock(events_to_yield):
     return mock_runner, mock_session
 
 
+def _make_fake_settings(**overrides):
+    defaults = {
+        "GOOGLE_API_KEY": "",
+        "GOOGLE_MODEL_NAME": "",
+        "CEREBRAS_API_KEY": "",
+        "GROQ_API_KEY": "",
+        "OPENROUTER_API_KEY": "",
+        "OPENAI_API_KEY": "test-key",
+        "LLM_PRIMARY_MODEL": "",
+        "LLM_FALLBACK_MODELS": "",
+        "LLM_SUMMARY_MODEL": "",
+        "LLM_REQUEST_TIMEOUT_SECONDS": 25.0,
+        "GEMINI_THINKING_BUDGET": 0,
+    }
+    defaults.update(overrides)
+    return MagicMock(**defaults)
+
+
 # ------------------------------------------------------------------ #
 # process_chat                                                        #
 # ------------------------------------------------------------------ #
@@ -54,18 +97,23 @@ def _make_runner_mock(events_to_yield):
 
 class TestProcessChat:
     @pytest.mark.asyncio
-    async def test_returns_final_response(self, adk_svc):
-        """process_chat returns the text from the final event."""
+    async def test_returns_final_response_and_flattens_tools(self, adk_svc):
+        """process_chat attaches all flattened tool groups directly to root agent."""
         db = AsyncMock()
         history = [
             ChatHistory(role="user", content="Hi"),
             ChatHistory(role="model", content="Hello!"),
         ]
 
-        # Build a mock event that looks like a final response
         mock_event = MagicMock()
         mock_event.is_final_response.return_value = True
         mock_event.author = "VestaRootAgent"
+        mock_event.model_version = "cerebras/gpt-oss-120b"
+        mock_event.usage_metadata = MagicMock(
+            prompt_token_count=120,
+            candidates_token_count=30,
+            total_token_count=150,
+        )
         mock_part = MagicMock()
         mock_part.text = "I'm doing well, thank you!"
         mock_part.function_call = None
@@ -74,23 +122,32 @@ class TestProcessChat:
 
         mock_runner, _ = _make_runner_mock([mock_event])
 
+        w_tool = AsyncMock()
+        c_tool = AsyncMock()
+        e_tool = AsyncMock()
+        t_tool = AsyncMock()
+        k_tool = AsyncMock()
+        m_tool = AsyncMock()
+
         with (
             patch("app.services.adk_service.create_tools") as mock_create_tools,
-            patch("app.services.adk_service.create_weather_agent"),
             patch("app.services.adk_service.create_root_agent") as mock_create_root,
             patch(
                 "app.services.adk_service.build_personalized_prompt",
                 new_callable=AsyncMock,
+                return_value="system prompt",
             ),
             patch("app.services.adk_service.InMemoryRunner", return_value=mock_runner),
+            patch.object(adk_svc, "_log_llm_usage") as mock_log_usage,
         ):
             mock_create_tools.return_value = {
-                "weather": [AsyncMock()],
-                "calendar": [AsyncMock(), AsyncMock()],
-                "email": [AsyncMock()],
-                "knowledge": [AsyncMock()],
+                "weather": [w_tool],
+                "calendar": [c_tool],
+                "email": [e_tool],
+                "tasks": [t_tool],
+                "knowledge": [k_tool],
+                "memory": [m_tool],
             }
-            # Root agent needs sub_agents for the delegation check
             mock_root = MagicMock()
             mock_root.name = "VestaRootAgent"
             mock_root.sub_agents = []
@@ -104,6 +161,16 @@ class TestProcessChat:
             )
 
             assert result == "I'm doing well, thank you!"
+            passed_tools = mock_create_root.call_args.kwargs["tools"]
+            assert passed_tools == [w_tool, c_tool, e_tool, t_tool, k_tool, m_tool]
+            mock_log_usage.assert_called_once_with(
+                operation="process_chat",
+                resolved_model="cerebras/gpt-oss-120b",
+                prompt_tokens=120,
+                completion_tokens=30,
+                total_tokens=150,
+                tool_calls_count=0,
+            )
 
     @pytest.mark.asyncio
     async def test_returns_fallback_on_empty_response(self, adk_svc):
@@ -114,12 +181,13 @@ class TestProcessChat:
         mock_event.is_final_response.return_value = False
         mock_event.author = "VestaRootAgent"
         mock_event.content = None
+        mock_event.usage_metadata = None
+        mock_event.model_version = None
 
         mock_runner, _ = _make_runner_mock([mock_event])
 
         with (
             patch("app.services.adk_service.create_tools") as mock_ct,
-            patch("app.services.adk_service.create_weather_agent"),
             patch("app.services.adk_service.create_root_agent") as mock_create_root,
             patch(
                 "app.services.adk_service.build_personalized_prompt",
@@ -131,7 +199,9 @@ class TestProcessChat:
                 "weather": [],
                 "calendar": [],
                 "email": [],
+                "tasks": [],
                 "knowledge": [],
+                "memory": [],
             }
             mock_root = MagicMock()
             mock_root.name = "VestaRootAgent"
@@ -145,11 +215,10 @@ class TestProcessChat:
             assert result == "I couldn't generate a response. Please try again."
 
     @pytest.mark.asyncio
-    async def test_logs_tool_calls(self, adk_svc):
-        """process_chat logs function calls from events."""
+    async def test_logs_tool_calls_and_usage(self, adk_svc):
+        """process_chat logs function calls and structured token usage."""
         db = AsyncMock()
 
-        # Event with a function call
         mock_fc = MagicMock()
         mock_fc.name = "get_weather_info"
         mock_fc.args = {"city": "Kyiv"}
@@ -160,11 +229,16 @@ class TestProcessChat:
 
         mock_event_fc = MagicMock()
         mock_event_fc.is_final_response.return_value = False
-        mock_event_fc.author = "WeatherAgent"
+        mock_event_fc.author = "VestaRootAgent"
+        mock_event_fc.model_version = "gemini-test"
+        mock_event_fc.usage_metadata = MagicMock(
+            prompt_token_count=200,
+            candidates_token_count=25,
+            total_token_count=225,
+        )
         mock_event_fc.content = MagicMock()
         mock_event_fc.content.parts = [mock_part_fc]
 
-        # Final response event
         mock_part_text = MagicMock()
         mock_part_text.text = "Weather is sunny."
         mock_part_text.function_call = None
@@ -172,6 +246,12 @@ class TestProcessChat:
         mock_event_final = MagicMock()
         mock_event_final.is_final_response.return_value = True
         mock_event_final.author = "VestaRootAgent"
+        mock_event_final.model_version = "gemini-test"
+        mock_event_final.usage_metadata = MagicMock(
+            prompt_token_count=240,
+            candidates_token_count=40,
+            total_token_count=280,
+        )
         mock_event_final.content = MagicMock()
         mock_event_final.content.parts = [mock_part_text]
 
@@ -179,7 +259,6 @@ class TestProcessChat:
 
         with (
             patch("app.services.adk_service.create_tools") as mock_ct,
-            patch("app.services.adk_service.create_weather_agent"),
             patch("app.services.adk_service.create_root_agent") as mock_create_root,
             patch(
                 "app.services.adk_service.build_personalized_prompt",
@@ -187,23 +266,20 @@ class TestProcessChat:
             ),
             patch("app.services.adk_service.InMemoryRunner", return_value=mock_runner),
             patch.object(adk_svc, "_log_function_call") as mock_log_fc,
-            patch.object(adk_svc, "_log_agent_delegation") as mock_log_del,
+            patch.object(adk_svc, "_log_llm_usage") as mock_log_usage,
         ):
             mock_ct.return_value = {
                 "weather": [],
                 "calendar": [],
                 "email": [],
+                "tasks": [],
                 "knowledge": [],
+                "memory": [],
             }
 
-            # Provide sub_agents so delegation check works
-            mock_weather = MagicMock()
-            mock_weather.name = "WeatherAgent"
-            mock_knowledge = MagicMock()
-            mock_knowledge.name = "KnowledgeAgent"
             mock_root = MagicMock()
             mock_root.name = "VestaRootAgent"
-            mock_root.sub_agents = [mock_weather, mock_knowledge]
+            mock_root.sub_agents = []
             mock_create_root.return_value = mock_root
 
             result = await adk_svc.process_chat(
@@ -215,7 +291,14 @@ class TestProcessChat:
 
             assert result == "Weather is sunny."
             mock_log_fc.assert_called_once_with(mock_fc)
-            mock_log_del.assert_called_once_with("WeatherAgent")
+            mock_log_usage.assert_called_once_with(
+                operation="process_chat",
+                resolved_model="gemini-test",
+                prompt_tokens=440,
+                completion_tokens=65,
+                total_tokens=505,
+                tool_calls_count=1,
+            )
 
 
 # ------------------------------------------------------------------ #
@@ -226,7 +309,7 @@ class TestProcessChat:
 class TestGenerateSessionSummary:
     @pytest.mark.asyncio
     async def test_returns_summary_text(self, adk_svc):
-        """generate_session_summary returns the agent's response text."""
+        """generate_session_summary returns the agent's response text and logs usage."""
         messages = [
             ChatHistory(role="user", content="Tell me about Python."),
             ChatHistory(role="model", content="Python is a programming language."),
@@ -237,6 +320,12 @@ class TestGenerateSessionSummary:
 
         mock_event = MagicMock()
         mock_event.is_final_response.return_value = True
+        mock_event.model_version = "gemini-test"
+        mock_event.usage_metadata = MagicMock(
+            prompt_token_count=80,
+            candidates_token_count=20,
+            total_token_count=100,
+        )
         mock_event.content = MagicMock()
         mock_event.content.parts = [mock_part]
 
@@ -245,6 +334,7 @@ class TestGenerateSessionSummary:
         with (
             patch("app.services.adk_service.create_summary_agent"),
             patch("app.services.adk_service.InMemoryRunner", return_value=mock_runner),
+            patch.object(adk_svc, "_log_llm_usage") as mock_log_usage,
         ):
             result = await adk_svc.generate_session_summary(
                 current_summary=None,
@@ -252,15 +342,21 @@ class TestGenerateSessionSummary:
             )
 
             assert result == "User discussed Python programming."
+            mock_log_usage.assert_called_once_with(
+                operation="session_summary",
+                resolved_model="gemini-test",
+                prompt_tokens=80,
+                completion_tokens=20,
+                total_tokens=100,
+                tool_calls_count=0,
+            )
 
     @pytest.mark.asyncio
     async def test_returns_fallback_on_error(self, adk_svc):
         """On error, returns existing summary."""
-        with (
-            patch(
-                "app.services.adk_service.create_summary_agent",
-                side_effect=Exception("boom"),
-            ),
+        with patch(
+            "app.services.adk_service.create_summary_agent",
+            side_effect=Exception("boom"),
         ):
             result = await adk_svc.generate_session_summary(
                 current_summary="Existing summary.",
@@ -272,11 +368,9 @@ class TestGenerateSessionSummary:
     @pytest.mark.asyncio
     async def test_returns_empty_string_when_no_summary_and_error(self, adk_svc):
         """On error with no existing summary, returns empty string."""
-        with (
-            patch(
-                "app.services.adk_service.create_summary_agent",
-                side_effect=Exception("boom"),
-            ),
+        with patch(
+            "app.services.adk_service.create_summary_agent",
+            side_effect=Exception("boom"),
         ):
             result = await adk_svc.generate_session_summary(
                 current_summary=None,
@@ -312,36 +406,102 @@ class TestMapHistory:
 
 
 # ------------------------------------------------------------------ #
+# Model resolution & fallback chain                                   #
+# ------------------------------------------------------------------ #
+
+
+class TestModelResolutionAndFallback:
+    @pytest.fixture(autouse=True)
+    def clear_provider_env(self, monkeypatch):
+        for env_key in (
+            "GOOGLE_API_KEY",
+            "CEREBRAS_API_KEY",
+            "GROQ_API_KEY",
+            "OPENROUTER_API_KEY",
+            "OPENAI_API_KEY",
+        ):
+            monkeypatch.delenv(env_key, raising=False)
+
+    def test_auto_chain_cerebras_groq_gemini(self):
+        fake = _make_fake_settings(
+            CEREBRAS_API_KEY="csk-test",
+            GROQ_API_KEY="gsk-test",
+            GOOGLE_API_KEY="gai-test",
+            GOOGLE_MODEL_NAME="gemini-3.5-flash",
+        )
+        candidates = resolve_model_candidates(fake)
+        assert candidates == [
+            "cerebras/gpt-oss-120b",
+            "cerebras/qwen-3.8-27b",
+            "groq/openai/gpt-oss-120b",
+            "groq/llama-3.3-70b-versatile",
+            "gemini-3.5-flash",
+        ]
+
+        model = build_adk_model(candidates, thinking_budget=0, timeout=20.0)
+        assert isinstance(model, FallbackModel)
+        assert len(model.models) == 5
+        assert isinstance(model.models[0], LiteLlm)
+        assert model.models[0].model == "cerebras/gpt-oss-120b"
+        assert isinstance(model.models[1], LiteLlm)
+        assert model.models[1].model == "cerebras/qwen-3.8-27b"
+        assert isinstance(model.models[2], LiteLlm)
+        assert model.models[2].model == "groq/openai/gpt-oss-120b"
+        assert isinstance(model.models[3], LiteLlm)
+        assert model.models[3].model == "groq/llama-3.3-70b-versatile"
+        assert isinstance(model.models[4], ConfiguredGemini)
+        assert model.models[4].model == "gemini-3.5-flash"
+        assert 408 in model.retriable_status_codes
+        assert 429 in model.retriable_status_codes
+
+    def test_single_gemini_returns_plain_string(self):
+        fake = _make_fake_settings(
+            GOOGLE_API_KEY="gai-test",
+            GOOGLE_MODEL_NAME="gemini-test",
+        )
+        candidates = resolve_model_candidates(fake)
+        assert candidates == ["gemini-test"]
+        assert build_adk_model(candidates, thinking_budget=0) == "gemini-test"
+
+    def test_explicit_primary_and_fallbacks_skip_uncredentialed(self):
+        fake = _make_fake_settings(
+            CEREBRAS_API_KEY="csk-test",
+            GOOGLE_API_KEY="gai-test",
+            GOOGLE_MODEL_NAME="gemini-3.5-flash",
+            LLM_PRIMARY_MODEL="cerebras/qwen-3.8-27b",
+            LLM_FALLBACK_MODELS="groq/llama-3.3-70b-versatile,openrouter/meta-llama/llama-3.3-70b:free",
+        )
+        candidates = resolve_model_candidates(fake)
+        assert candidates == ["cerebras/qwen-3.8-27b", "gemini-3.5-flash"]
+
+    def test_raises_when_no_provider_configured(self):
+        fake = _make_fake_settings()
+        with pytest.raises(ValueError, match="No LLM provider configured"):
+            resolve_model_candidates(fake)
+
+    def test_is_gemini_model_name(self):
+        assert is_gemini_model_name("gemini-3.5-flash") is True
+        assert is_gemini_model_name("gemma-4-31b") is True
+        assert is_gemini_model_name("cerebras/gpt-oss-120b") is False
+        assert is_gemini_model_name("groq/openai/gpt-oss-120b") is False
+        assert is_gemini_model_name("openrouter/google/gemini-2.0-flash:free") is False
+
+
+# ------------------------------------------------------------------ #
 # Thinking budget configuration                                       #
 # ------------------------------------------------------------------ #
 
 
 class TestAgentThinkingBudget:
     def test_agents_gemini_2_thinking_budget(self):
-        from app.agents.knowledge_agent import create_knowledge_agent
         from app.agents.root_agent import create_root_agent
-        from app.agents.secretary_agent import create_secretary_agent
         from app.agents.summary_agent import create_summary_agent
-        from app.agents.weather_agent import create_weather_agent
-
-        weather = create_weather_agent(tools=[], model="gemini-2.5-flash", thinking_budget=0)
-        assert weather.generate_content_config is not None
-        assert weather.generate_content_config.thinking_config.thinking_budget == 0
-
-        secretary = create_secretary_agent(tools=[], model="gemini-2.5-flash", thinking_budget=0)
-        assert secretary.generate_content_config is not None
-        assert secretary.generate_content_config.thinking_config.thinking_budget == 0
-
-        knowledge = create_knowledge_agent(tools=[], model="gemini-2.5-flash", thinking_budget=0)
-        assert knowledge.generate_content_config is not None
-        assert knowledge.generate_content_config.thinking_config.thinking_budget == 0
 
         summary = create_summary_agent(model="gemini-2.5-flash", thinking_budget=0)
         assert summary.generate_content_config is not None
         assert summary.generate_content_config.thinking_config.thinking_budget == 0
 
         root = create_root_agent(
-            sub_agents=[weather, secretary, knowledge],
             system_instruction="prompt",
             model="gemini-2.5-flash",
             thinking_budget=0,
@@ -350,55 +510,75 @@ class TestAgentThinkingBudget:
         assert root.generate_content_config.thinking_config.thinking_budget == 0
 
     def test_agents_gemini_3_thinking_level(self):
-        from app.agents.knowledge_agent import create_knowledge_agent
         from app.agents.root_agent import create_root_agent
-        from app.agents.secretary_agent import create_secretary_agent
         from app.agents.summary_agent import create_summary_agent
-        from app.agents.weather_agent import create_weather_agent
-        from google.genai.types import ThinkingLevel
-
-        weather = create_weather_agent(tools=[], model="gemini-3.5-flash-lite", thinking_budget=0)
-        assert weather.generate_content_config is not None
-        assert weather.generate_content_config.thinking_config.thinking_level == ThinkingLevel.MINIMAL
-
-        secretary = create_secretary_agent(tools=[], model="gemini-3.5-flash-lite", thinking_budget=0)
-        assert secretary.generate_content_config is not None
-        assert secretary.generate_content_config.thinking_config.thinking_level == ThinkingLevel.MINIMAL
-
-        knowledge = create_knowledge_agent(tools=[], model="gemini-3.5-flash-lite", thinking_budget=0)
-        assert knowledge.generate_content_config is not None
-        assert knowledge.generate_content_config.thinking_config.thinking_level == ThinkingLevel.MINIMAL
 
         summary = create_summary_agent(model="gemini-3.5-flash-lite", thinking_budget=0)
         assert summary.generate_content_config is not None
-        assert summary.generate_content_config.thinking_config.thinking_level == ThinkingLevel.MINIMAL
+        assert (
+            summary.generate_content_config.thinking_config.thinking_level
+            == ThinkingLevel.MINIMAL
+        )
 
         root = create_root_agent(
-            sub_agents=[weather, secretary, knowledge],
             system_instruction="prompt",
             model="gemini-3.5-flash-lite",
             thinking_budget=0,
         )
         assert root.generate_content_config is not None
-        assert root.generate_content_config.thinking_config.thinking_level == ThinkingLevel.MINIMAL
+        assert (
+            root.generate_content_config.thinking_config.thinking_level
+            == ThinkingLevel.MINIMAL
+        )
+
+    def test_non_gemini_and_fallback_skip_generate_content_config(self):
+        assert build_thinking_config("cerebras/gpt-oss-120b", 0) is None
+        assert (
+            build_agent_generate_content_config(
+                LiteLlm(model="cerebras/gpt-oss-120b"), thinking_budget=0
+            )
+            is None
+        )
+        fallback = FallbackModel(
+            models=[
+                LiteLlm(model="cerebras/gpt-oss-120b"),
+                ConfiguredGemini(model="gemini-3.5-flash", thinking_budget=0),
+            ]
+        )
+        assert (
+            build_agent_generate_content_config(fallback, thinking_budget=0) is None
+        )
 
     def test_gemini_3_positive_and_pro_thinking_levels(self):
-        from app.agents.common import build_thinking_config
-        from google.genai.types import ThinkingLevel
-
-        assert build_thinking_config("gemini-3.5-flash-lite", 1024).thinking_level == ThinkingLevel.LOW
-        assert build_thinking_config("gemini-3.5-flash-lite", 4096).thinking_level == ThinkingLevel.MEDIUM
-        assert build_thinking_config("gemini-3.5-flash-lite", 16384).thinking_level == ThinkingLevel.HIGH
+        assert (
+            build_thinking_config("gemini-3.5-flash-lite", 1024).thinking_level
+            == ThinkingLevel.LOW
+        )
+        assert (
+            build_thinking_config("gemini-3.5-flash-lite", 4096).thinking_level
+            == ThinkingLevel.MEDIUM
+        )
+        assert (
+            build_thinking_config("gemini-3.5-flash-lite", 16384).thinking_level
+            == ThinkingLevel.HIGH
+        )
         assert build_thinking_config("gemini-3.5-flash-lite", -1) is None
 
         # Non-flash Gemini 3 models fall back to LOW instead of MINIMAL
-        assert build_thinking_config("gemini-3-pro", 0).thinking_level == ThinkingLevel.LOW
-        assert build_thinking_config("gemini-3-pro", 4096).thinking_level == ThinkingLevel.LOW
-        assert build_thinking_config("gemini-3-pro", 16384).thinking_level == ThinkingLevel.HIGH
+        assert (
+            build_thinking_config("gemini-3-pro", 0).thinking_level
+            == ThinkingLevel.LOW
+        )
+        assert (
+            build_thinking_config("gemini-3-pro", 4096).thinking_level
+            == ThinkingLevel.LOW
+        )
+        assert (
+            build_thinking_config("gemini-3-pro", 16384).thinking_level
+            == ThinkingLevel.HIGH
+        )
 
     def test_gemini_2_5_pro_zero_budget_omitted(self):
-        from app.agents.common import build_agent_generate_content_config, build_thinking_config
-
         assert build_thinking_config("gemini-2.5-pro", 0) is None
         assert build_agent_generate_content_config("gemini-2.5-pro", 0) is None
 
@@ -407,6 +587,31 @@ class TestAgentThinkingBudget:
         assert cfg.thinking_budget == 1024
 
     def test_agents_no_budget_returns_none(self):
-        from app.agents.common import build_agent_generate_content_config
+        assert (
+            build_agent_generate_content_config(
+                model="gemini-3.5-flash-lite", thinking_budget=None
+            )
+            is None
+        )
 
-        assert build_agent_generate_content_config(model="gemini-3.5-flash-lite", thinking_budget=None) is None
+    @pytest.mark.asyncio
+    async def test_configured_gemini_injects_thinking_config(self):
+        from google.genai import types
+
+        llm = ConfiguredGemini(model="gemini-3.5-flash", thinking_budget=0)
+        fake_request = MagicMock()
+        fake_request.config = types.GenerateContentConfig()
+
+        async def fake_super(self, req, stream=False):
+            yield MagicMock(req=req)
+
+        with patch(
+            "google.adk.models.google_llm.Gemini.generate_content_async",
+            new=fake_super,
+        ):
+            results = [r async for r in llm.generate_content_async(fake_request)]
+
+        assert len(results) == 1
+        assert (
+            fake_request.config.thinking_config.thinking_level == ThinkingLevel.MINIMAL
+        )

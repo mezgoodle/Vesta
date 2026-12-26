@@ -7,18 +7,20 @@ concise summaries of recent conversation messages.
 """
 
 from google.adk.agents import LlmAgent
+from google.adk.models import BaseLlm
 
 from app.agents.common import build_agent_generate_content_config
 
 
 def create_summary_agent(
-    model: str, thinking_budget: int | None = None
+    model: str | BaseLlm, thinking_budget: int | None = None
 ) -> LlmAgent:
     """
     Create the Summary agent.
 
     Args:
-        model: The Gemini model name (e.g. ``gemini-2.5-flash``).
+        model: Model name string or ADK ``BaseLlm`` instance (e.g. ``LiteLlm``
+               or ``FallbackModel``).
         thinking_budget: Optional Gemini thinking budget.
 
     Returns:

@@ -78,11 +78,22 @@ MODEL_PRICING_PER_1M: dict[str, tuple[float, float]] = {
     "gemini-2.0-flash-lite": (0.075, 0.30),
     "gemini-1.5-flash": (0.075, 0.30),
     "gemini-1.5-pro": (1.25, 5.00),
+    "cerebras/gpt-oss-120b": (0.35, 0.75),
+    "cerebras/qwen-3.8-27b": (0.99, 1.49),
+    "cerebras/qwen-3-32b": (0.40, 0.80),
+    "cerebras/llama-3.3-70b": (0.85, 1.20),
+    "groq/openai/gpt-oss-120b": (0.33, 0.71),
+    "groq/openai/gpt-oss-20b": (0.17, 0.36),
+    "groq/llama-3.3-70b-versatile": (0.59, 0.79),
+    "groq/llama-3.1-8b-instant": (0.05, 0.08),
 }
 
 
 def calculate_cost(model: str, input_tokens: int, output_tokens: int) -> float:
     """Calculate estimated cost in USD for a given token usage."""
+    if model.endswith(":free"):
+        return 0.0
+
     rates = MODEL_PRICING_PER_1M.get(model)
     if not rates:
         # Fallback matching by descending key length so specific variants (e.g. lite) match first

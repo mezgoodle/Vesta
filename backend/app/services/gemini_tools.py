@@ -615,6 +615,34 @@ def create_tools(
 
 
 # ------------------------------------------------------------------ #
+# Tool flattening helper                                              #
+# ------------------------------------------------------------------ #
+
+_TOOL_GROUP_ORDER: tuple[str, ...] = (
+    "weather",
+    "calendar",
+    "email",
+    "tasks",
+    "knowledge",
+    "memory",
+)
+
+
+def flatten_tools(tool_groups: dict[str, list[Callable]]) -> list[Callable]:
+    """Flatten grouped tool callables into a single deterministic list."""
+    flattened: list[Callable] = []
+    seen_groups: set[str] = set()
+    for group_name in _TOOL_GROUP_ORDER:
+        if group_name in tool_groups:
+            flattened.extend(tool_groups[group_name])
+            seen_groups.add(group_name)
+    for group_name, group_tools in tool_groups.items():
+        if group_name not in seen_groups:
+            flattened.extend(group_tools)
+    return flattened
+
+
+# ------------------------------------------------------------------ #
 # Build system instruction helper                                     #
 # ------------------------------------------------------------------ #
 
@@ -624,9 +652,9 @@ def build_system_instruction(
     current_time_str: str | None = None,
 ) -> str:
     """
-    Build the dynamic system instruction for the root agent.
+    Build the dynamic system instruction for the unified Vesta agent.
 
-    This is extracted so both the ADK service and tests can use it.
+    This is extracted so both the ADK service and evaluation/tests can use it.
 
     Args:
         session_summary: Optional rolling summary of the conversation so far.
@@ -646,16 +674,15 @@ def build_system_instruction(
         f"{settings.SYSTEM_INSTRUCTION}\n"
         f"Current Date and Time: {current_time_str}.\n"
         f"User's Location: Ukraine (default for weather).\n"
-        f"--- DELEGATION GUIDELINES ---\n"
-        f"1. For weather-only questions (current weather, forecasts, temperature, precipitation, even if mentioning 'today', 'tomorrow', or specific days/cities), delegate directly to WeatherAgent. For combined requests asking about both schedule/tasks and weather, or explicit daily briefings, follow rule 5.\n"
-        f"2. For calendar, scheduling, email, inbox, or task/to-do list management questions, delegate to SecretaryAgent.\n"
-        f"3. For questions about personal documents or knowledge base, delegate to KnowledgeAgent.\n"
-        f"4. For general conversation that doesn't need any tools, respond directly without delegation.\n"
-        f"5. Daily Briefing / Combined Requests: If the user asks for a daily briefing/agenda, or asks about BOTH their schedule/tasks and the weather (e.g., 'what does my day look like?', 'plan for today', 'what is scheduled today and what is the weather?', 'daily briefing', 'мій день'), delegate first to SecretaryAgent for schedule/tasks and then WeatherAgent for weather to provide a complete summary. Do NOT delegate to SecretaryAgent for queries that are purely about weather.\n"
-        f"6. When scheduling or referencing dates, use the 'Current Date' above as a reference to calculate relative "
-        f"dates like 'tomorrow' or 'next Friday'.\n"
-        f"7. Clarity: If the user's request is ambiguous (e.g., 'What's the weather?'), "
-        f"assume their current location (Ukraine) unless specified otherwise.\n\n"
+        f"--- TOOL & CAPABILITY GUIDELINES ---\n"
+        f"1. Direct Conversation: For greetings, casual chat, or general knowledge questions that do not need personal data or live weather, respond directly without calling any tools.\n"
+        f"2. Weather: Use `get_weather_info` for current weather and forecasts (up to 14 days). ALWAYS translate city names to English (e.g., 'Київ' -> 'Kyiv'). If the location is ambiguous, default to Ukraine (Kyiv). Use `days=1` for today.\n"
+        f"3. Calendar: Use `get_calendar_events` to view events, `schedule_event_tool` to create events with ISO 8601 `YYYY-MM-DDTHH:MM:SS` start time (Europe/Kyiv), and `update_calendar_event_tool` / `delete_calendar_event_tool` to modify or delete events. If you don't know the event ID, call `get_calendar_events` first; if multiple events match, ask the user for clarification before modifying or deleting.\n"
+        f"4. Tasks: Use `get_tasks_tool`, `create_task_tool`, `complete_task_tool`, and `delete_task_tool` for Google Tasks / to-do items. If you don't know the task ID, call `get_tasks_tool` first.\n"
+        f"5. Email: Use `check_emails` to search and read Gmail messages. Extract key points, important dates, amounts, and Action Items into concise, structured summaries.\n"
+        f"6. Daily Briefing / Combined Requests: When the user asks about 'today', 'my day', 'мій день', or a combined schedule+weather overview, proactively call `get_calendar_events(days=1)`, `get_tasks_tool()`, and `get_weather_info(city='<resolved_city>', days=1)` in the same turn to give a complete briefing.\n"
+        f"7. Personal Knowledge Base: Use `consult_knowledge_base` for personal notes, recipes, reports, manuals, appliance/equipment guides, or files stored on Google Drive. Base your answer strictly on the retrieved documents, cite source context, and suggest syncing documents if no relevant results are returned. Do NOT call it for generic questions unrelated to saved files.\n"
+        f"8. Date & Language Accuracy: Resolve relative dates ('today', 'tomorrow', 'next Friday') using 'Current Date and Time' above. Reply naturally, concisely, and friendly in the user's language (e.g., fluent Ukrainian).\n\n"
         f"{settings.TELEGRAM_HTML_GUIDELINES}"
     )
 
@@ -716,10 +743,10 @@ async def build_personalized_prompt(
             memory_section += "Stored user facts:\n"
             # Return in chronological order (oldest first)
             for fact in reversed(facts):
-                # Escape backticks and replace newlines to prevent markdown/instruction injection
+                # Escape backticks, replace newlines, and cap length to prevent prompt bloat/injection
                 sanitized_content = fact.fact_content.replace("`", "'").replace(
                     "\n", " "
-                )
+                )[:300]
                 if fact.category:
                     sanitized_category = fact.category.replace("`", "'").replace(
                         "\n", " "

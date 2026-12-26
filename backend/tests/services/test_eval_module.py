@@ -30,6 +30,15 @@ def test_calculate_cost():
     cost_lite = calculate_cost("gemini-3.5-flash-lite-preview", 1_000_000, 1_000_000)
     assert cost_lite == 0.375  # 0.075 + 0.30
 
+    cost_cerebras = calculate_cost("cerebras/gpt-oss-120b", 1_000_000, 1_000_000)
+    assert cost_cerebras == 1.10  # 0.35 + 0.75
+
+    cost_groq = calculate_cost("groq/openai/gpt-oss-120b", 1_000_000, 1_000_000)
+    assert cost_groq == 1.04  # 0.33 + 0.71
+
+    cost_free = calculate_cost("openrouter/meta-llama/llama-3.3-70b:free", 500_000, 500_000)
+    assert cost_free == 0.0
+
 
 def test_scenario_validators():
     """Test argument validation functions."""
@@ -220,3 +229,69 @@ def test_generate_markdown_report():
     assert "# 📊 Gemini Models E2E Evaluation & Benchmark Report" in report
     assert "gemini-2.5-flash" in report
     assert "100.0%" in report
+
+
+async def test_evaluator_litellm_model_via_adk_runner():
+    """Test evaluating a LiteLLM model (e.g. Cerebras) via ADK InMemoryRunner."""
+    from unittest.mock import patch
+
+    evaluator = GeminiModelEvaluator(api_key="test_key_fake")
+
+    mock_session = MagicMock()
+    mock_session.id = "eval-session-1"
+
+    mock_event_text = MagicMock()
+    mock_event_text.is_final_response.return_value = True
+    mock_event_text.usage_metadata = MagicMock(
+        prompt_token_count=150,
+        candidates_token_count=40,
+        total_token_count=190,
+    )
+    mock_part = MagicMock()
+    mock_part.text = "Sunny in Kyiv, 22°C."
+    mock_event_text.content = MagicMock(parts=[mock_part])
+
+    captured = {}
+
+    def fake_runner_init(agent, app_name):
+        captured["agent"] = agent
+        captured["app_name"] = app_name
+        runner = MagicMock()
+        runner.session_service = AsyncMock()
+        runner.session_service.create_session = AsyncMock(return_value=mock_session)
+
+        async def fake_run_async(**kwargs):
+            # Invoke the agent's weather tool to simulate ADK tool execution
+            weather_tool = next(
+                t for t in agent.tools if getattr(t, "__name__", "") == "get_weather_info"
+            )
+            await weather_tool(city="Kyiv", days=3)
+            yield mock_event_text
+
+        runner.run_async = fake_run_async
+        return runner
+
+    test_case = EvalTestCase(
+        name="test_cerebras_weather",
+        prompt="Яка погода в Києві?",
+        expected_tools=["get_weather_info"],
+        tool_arg_validators={"get_weather_info": _validate_weather_args},
+        expected_content_keywords=["Kyiv"],
+    )
+
+    with patch("app.eval.runner.InMemoryRunner", side_effect=fake_runner_init):
+        result = await evaluator.evaluate_single_test_case(
+            model="cerebras/gpt-oss-120b",
+            test_case=test_case,
+        )
+
+    assert result.success is True
+    assert result.model == "cerebras/gpt-oss-120b"
+    assert result.input_tokens == 150
+    assert result.output_tokens == 40
+    assert result.total_tokens == 190
+    assert len(result.tools_called) == 1
+    assert result.tools_called[0].name == "get_weather_info"
+    assert result.tools_called[0].args == {"city": "Kyiv", "days": 3}
+    assert captured["agent"].model.model == "cerebras/gpt-oss-120b"
+

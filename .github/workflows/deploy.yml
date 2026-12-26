@@ -123,6 +123,15 @@ jobs:
           docker push ${{ env.IMAGE_TAG }}
           docker push ${{ env.BOT_IMAGE_TAG }}
 
+      - name: Run Database Migrations
+        run: |-
+          docker run --rm \
+            -e DATABASE_URL="${DATABASE_URL}" \
+            --entrypoint alembic \
+            "${{ env.IMAGE_TAG }}" upgrade head
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+
       - name: Deploy Backend to Cloud Run
         uses: google-github-actions/deploy-cloudrun@v2
         with:
@@ -144,6 +153,11 @@ jobs:
             OPENWEATHER_API_KEY=${{ secrets.OPENWEATHER_API_KEY }}
             GOOGLE_API_KEY=${{ secrets.GOOGLE_API_KEY }}
             GOOGLE_MODEL_NAME=${{ secrets.GOOGLE_MODEL_NAME }}
+            CEREBRAS_API_KEY=${{ secrets.CEREBRAS_API_KEY }}
+            GROQ_API_KEY=${{ secrets.GROQ_API_KEY }}
+            OPENROUTER_API_KEY=${{ secrets.OPENROUTER_API_KEY }}
+            LLM_PRIMARY_MODEL=${{ secrets.LLM_PRIMARY_MODEL }}
+            LLM_FALLBACK_MODELS=${{ secrets.LLM_FALLBACK_MODELS }}
             SYSTEM_INSTRUCTION=${{ secrets.SYSTEM_INSTRUCTION }}
             LLAMA_PARSE_API_KEY=${{ secrets.LLAMA_PARSE_API_KEY }}
             GOOGLE_DRIVE_FOLDER_ID=${{ secrets.GOOGLE_DRIVE_FOLDER_ID }}

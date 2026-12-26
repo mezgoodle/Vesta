@@ -1,9 +1,9 @@
 """
-CLI runner for Gemini models benchmarking and evaluation.
+CLI runner for multi-provider LLM benchmarking and evaluation.
 
 Usage:
     uv run python -m scripts.benchmark_models
-    uv run python -m scripts.benchmark_models --models gemini-2.5-flash,gemini-2.0-flash
+    uv run python -m scripts.benchmark_models --models cerebras/gpt-oss-120b,groq/openai/gpt-oss-120b,gemini-3.5-flash
     uv run python -m scripts.benchmark_models --output-md benchmark_results.md
 """
 
@@ -20,17 +20,37 @@ backend_dir = Path(__file__).resolve().parent.parent
 if str(backend_dir) not in sys.path:
     sys.path.insert(0, str(backend_dir))
 
+from app.agents.common import (  # noqa: E402
+    DEFAULT_CEREBRAS_MODELS,
+    DEFAULT_GROQ_MODELS,
+    has_credentials_for_model,
+    sync_provider_env_vars,
+)
 from app.core.config import settings  # noqa: E402
 from app.eval.runner import GeminiModelEvaluator  # noqa: E402
 from app.eval.scenarios import get_standard_eval_scenarios  # noqa: E402
 
-DEFAULT_MODELS = [
+DEFAULT_GEMINI_MODELS = [
     "gemini-3.7-flash",
     "gemini-3.6-flash",
     "gemini-3.5-flash",
     "gemini-3.5-flash-lite",
     "gemini-3-flash-preview",
 ]
+DEFAULT_MODELS = DEFAULT_GEMINI_MODELS
+
+
+def get_default_benchmark_models() -> list[str]:
+    """Build the default benchmark model list from whichever API keys are configured."""
+    sync_provider_env_vars(settings)
+    models: list[str] = []
+    if has_credentials_for_model(DEFAULT_CEREBRAS_MODELS[0], settings):
+        models.extend(DEFAULT_CEREBRAS_MODELS)
+    if has_credentials_for_model(DEFAULT_GROQ_MODELS[0], settings):
+        models.extend(DEFAULT_GROQ_MODELS)
+    if has_credentials_for_model(DEFAULT_GEMINI_MODELS[0], settings):
+        models.extend(DEFAULT_GEMINI_MODELS)
+    return models or list(DEFAULT_GEMINI_MODELS)
 
 
 def _positive_int(value: str) -> int:
@@ -44,14 +64,18 @@ def _positive_int(value: str) -> int:
 
 
 def parse_args():
+    default_models = get_default_benchmark_models()
     parser = argparse.ArgumentParser(
-        description="Benchmark and evaluate multiple Gemini models on Vesta agent capabilities."
+        description="Benchmark and evaluate Gemini and LiteLLM models on Vesta agent capabilities."
     )
     parser.add_argument(
         "--models",
         type=str,
-        default=",".join(DEFAULT_MODELS),
-        help=f"Comma-separated list of Gemini models to test (default: {','.join(DEFAULT_MODELS)})",
+        default=",".join(default_models),
+        help=(
+            "Comma-separated list of models to test "
+            f"(default from configured keys: {','.join(default_models)})"
+        ),
     )
     parser.add_argument(
         "--concurrency",
@@ -75,15 +99,27 @@ def parse_args():
 
 
 async def main_async():
+    sync_provider_env_vars(settings)
     args = parse_args()
     models = [m.strip() for m in args.models.split(",") if m.strip()]
 
-    api_key = settings.GOOGLE_API_KEY or os.environ.get("GOOGLE_API_KEY")
-    if not api_key:
-        print("❌ Error: GOOGLE_API_KEY is not configured in settings or environment.", file=sys.stderr)
+    credentialed_models = [m for m in models if has_credentials_for_model(m, settings)]
+    if not credentialed_models:
+        print(
+            "❌ Error: No provider API key configured for the requested models "
+            f"({', '.join(models)}). Set CEREBRAS_API_KEY, GROQ_API_KEY, OPENROUTER_API_KEY, or GOOGLE_API_KEY.",
+            file=sys.stderr,
+        )
         sys.exit(1)
 
-    print("🚀 Starting Gemini Models Benchmark...")
+    skipped = [m for m in models if m not in credentialed_models]
+    if skipped:
+        print(f"⚠️ Skipping models without configured API keys: {', '.join(skipped)}")
+    models = credentialed_models
+
+    api_key = settings.GOOGLE_API_KEY or os.environ.get("GOOGLE_API_KEY") or None
+
+    print("🚀 Starting Multi-Provider Models Benchmark...")
     print(f"📦 Models to evaluate: {', '.join(models)}")
     scenarios = get_standard_eval_scenarios()
     print(f"🧪 Test scenarios count: {len(scenarios)}")
@@ -115,7 +151,7 @@ async def main_async():
             status_str = "✅ PASS" if r.success else "❌ FAIL"
             r_time = f"{r.latency_seconds}s"
             r_tokens = f"{r.input_tokens}/{r.output_tokens}"
-            
+
             if r.success:
                 tools_str = ", ".join(t.name for t in r.tools_called) or "(none)"
                 r_details = f"Tools: {tools_str}"

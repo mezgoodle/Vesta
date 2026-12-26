@@ -6,7 +6,11 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from app.schemas.calendar import CalendarEventCreate
-from app.services.gemini_tools import build_system_instruction, create_tools
+from app.services.gemini_tools import (
+    build_system_instruction,
+    create_tools,
+    flatten_tools,
+)
 
 
 @pytest.fixture
@@ -315,16 +319,19 @@ class TestBuildSystemInstruction:
     def test_basic(self):
         with patch("app.core.config.settings") as mock_settings:
             mock_settings.SYSTEM_INSTRUCTION = "You are Vesta."
+            mock_settings.TELEGRAM_HTML_GUIDELINES = "--- TELEGRAM HTML ---"
 
             result = build_system_instruction()
 
             assert "You are Vesta." in result
             assert "Current Date and Time" in result
-            assert "DELEGATION GUIDELINES" in result
+            assert "TOOL & CAPABILITY GUIDELINES" in result
+            assert result.count("--- TELEGRAM HTML ---") == 1
 
     def test_with_session_summary(self):
         with patch("app.core.config.settings") as mock_settings:
             mock_settings.SYSTEM_INSTRUCTION = "You are Vesta."
+            mock_settings.TELEGRAM_HTML_GUIDELINES = "--- TELEGRAM HTML ---"
 
             result = build_system_instruction(
                 session_summary="User asked about weather in Kyiv."
@@ -333,8 +340,38 @@ class TestBuildSystemInstruction:
             assert "CONVERSATION SUMMARY" in result
             assert "User asked about weather in Kyiv." in result
 
-    def test_delegation_guidelines_weather_boundary(self):
+    def test_unified_guidelines_cover_all_capabilities(self):
         result = build_system_instruction()
-        assert "For weather-only questions" in result
+        assert "Weather:" in result
+        assert "Calendar:" in result
+        assert "Tasks:" in result
+        assert "Email:" in result
         assert "Daily Briefing / Combined Requests:" in result
-        assert "Do NOT delegate to SecretaryAgent for queries that are purely about weather." in result
+        assert "Personal Knowledge Base:" in result
+        assert "get_calendar_events(days=1)" in result
+        assert "get_tasks_tool()" in result
+        assert "TELEGRAM HTML FORMATTING RULES" in result
+        assert result.count("TELEGRAM HTML FORMATTING RULES") == 1
+
+
+class TestFlattenTools:
+    def test_flatten_tools_returns_all_13_tools(self, tools):
+        tool_groups, _ = tools
+        flattened = flatten_tools(tool_groups)
+        assert len(flattened) == 13
+        names = [fn.__name__ for fn in flattened]
+        assert names == [
+            "get_weather_info",
+            "get_calendar_events",
+            "schedule_event_tool",
+            "update_calendar_event_tool",
+            "delete_calendar_event_tool",
+            "check_emails",
+            "get_tasks_tool",
+            "create_task_tool",
+            "complete_task_tool",
+            "delete_task_tool",
+            "consult_knowledge_base",
+            "remember_user_fact",
+            "delete_user_fact",
+        ]

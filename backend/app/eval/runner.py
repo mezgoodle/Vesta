@@ -1,16 +1,28 @@
 """
-Execution engine for evaluating and benchmarking multiple Gemini models.
+Execution engine for evaluating and benchmarking multiple LLM providers.
+
+Supports native Google Gemini models via ``google-genai`` as well as
+open-source / third-party models (Cerebras, Groq, OpenRouter) via
+Google ADK ``LlmAgent`` + ``LiteLlm`` + ``InMemoryRunner``.
 """
 
 import asyncio
 import datetime
 import logging
+import os
 import time
-from zoneinfo import ZoneInfo
 
 from google import genai
+from google.adk.agents import LlmAgent
+from google.adk.models.lite_llm import LiteLlm
+from google.adk.runners import InMemoryRunner
 from google.genai import types
 
+from app.agents.common import (
+    _clean_setting_str,
+    is_gemini_model_name,
+    sync_provider_env_vars,
+)
 from app.core.config import settings
 from app.eval.mock_tools import create_mock_tools
 from app.eval.models import (
@@ -20,52 +32,223 @@ from app.eval.models import (
     ToolCallRecord,
     calculate_cost,
 )
+from app.services.gemini_tools import build_system_instruction
 
 logger = logging.getLogger(__name__)
 
+_EVAL_APP_NAME = "vesta-eval"
+
+
+def _safe_int(val: object) -> int:
+    """Extract an integer token count safely (ignoring bools and MagicMocks)."""
+    return val if isinstance(val, int) and not isinstance(val, bool) else 0
+
 
 class GeminiModelEvaluator:
-    """Evaluates and benchmarks multiple Gemini models concurrently."""
+    """Evaluates and benchmarks multiple Gemini and LiteLLM models concurrently."""
 
     def __init__(
         self,
         api_key: str | None = None,
         max_concurrency: int = 4,
     ) -> None:
-        self.api_key = api_key or settings.GOOGLE_API_KEY
-        if not self.api_key:
+        sync_provider_env_vars(settings)
+
+        self.api_key = (
+            api_key
+            or _clean_setting_str(getattr(settings, "GOOGLE_API_KEY", ""))
+            or os.environ.get("GOOGLE_API_KEY", "").strip()
+        )
+        has_litellm_key = any(
+            _clean_setting_str(getattr(settings, key, ""))
+            or os.environ.get(key, "").strip()
+            for key in ("CEREBRAS_API_KEY", "GROQ_API_KEY", "OPENROUTER_API_KEY")
+        )
+        if not self.api_key and not has_litellm_key:
             raise ValueError(
-                "GOOGLE_API_KEY must be provided or configured in settings"
+                "At least one provider API key must be configured "
+                "(GOOGLE_API_KEY, CEREBRAS_API_KEY, GROQ_API_KEY, or OPENROUTER_API_KEY)"
             )
 
-        self.client = genai.Client(api_key=self.api_key)
+        self.client = genai.Client(api_key=self.api_key) if self.api_key else None
         self.semaphore = asyncio.Semaphore(max_concurrency)
 
     def _build_system_instruction(self) -> str:
-        try:
-            tz = ZoneInfo("Europe/Kyiv")
-        except Exception:
-            tz = ZoneInfo("Europe/Kiev")
-        now = datetime.datetime.now(tz)
-        current_time_str = now.strftime("%Y-%m-%d %H:%M (%A)")
+        return build_system_instruction()
 
-        return (
-            f"{settings.SYSTEM_INSTRUCTION}\n"
-            f"Current Date and Time: {current_time_str}.\n"
-            f"User's Location: Ukraine (default for weather).\n"
-            f"--- TOOL GUIDELINES ---\n"
-            f"1. Proactivity: If the user asks about 'today' or 'my day', proactively call BOTH `get_calendar_events(days=1)` and `get_weather_info(city='<resolved_city>', days=1)` to provide a complete summary.\n"
-            f"2. Weather: You can fetch both current weather and forecast for up to 14 days using `get_weather_info`. Always translate city name to English.\n"
-            f"3. Scheduling: When using `schedule_event_tool`, always use the 'Current Date' above as a reference to calculate relative dates like 'tomorrow' or 'next Friday'.\n"
-            f"4. Memory: When user shares personal details or preferences, use `remember_user_fact`."
+    def _build_eval_result(
+        self,
+        model: str,
+        test_case: EvalTestCase,
+        latency: float,
+        in_tokens: int,
+        out_tokens: int,
+        tot_tokens: int,
+        tools_called: list[ToolCallRecord],
+        response_text: str,
+        has_response: bool = True,
+        empty_error: str = "No candidates returned in response",
+    ) -> EvalResult:
+        """Validate tool calls and content against the test case expectations."""
+        cost = calculate_cost(model, in_tokens, out_tokens)
+        validation_errors: list[str] = []
+        called_tool_names = [tc.name for tc in tools_called]
+
+        if not has_response:
+            validation_errors.append(empty_error)
+
+        if not test_case.expected_tools and called_tool_names:
+            validation_errors.append(
+                f"Expected no tools to be called, but called: {called_tool_names}"
+            )
+
+        for expected in test_case.expected_tools:
+            if expected not in called_tool_names:
+                validation_errors.append(
+                    f"Expected tool '{expected}' was not called (called: {called_tool_names})"
+                )
+
+        for unexpected in test_case.unexpected_tools:
+            if unexpected in called_tool_names:
+                validation_errors.append(
+                    f"Unexpected tool '{unexpected}' was called"
+                )
+
+        for tc_record in tools_called:
+            if tc_record.name in test_case.tool_arg_validators:
+                validator = test_case.tool_arg_validators[tc_record.name]
+                if not validator(tc_record.args):
+                    validation_errors.append(
+                        f"Arguments for tool '{tc_record.name}' failed validation: {tc_record.args}"
+                    )
+
+        for kw in test_case.expected_content_keywords:
+            if kw.lower() not in response_text.lower():
+                validation_errors.append(
+                    f"Expected keyword '{kw}' missing in response"
+                )
+
+        return EvalResult(
+            model=model,
+            test_case_name=test_case.name,
+            success=len(validation_errors) == 0,
+            latency_seconds=round(latency, 3),
+            input_tokens=in_tokens,
+            output_tokens=out_tokens,
+            total_tokens=tot_tokens or (in_tokens + out_tokens),
+            estimated_cost_usd=cost,
+            tools_called=tools_called,
+            response_text=response_text,
+            validation_errors=validation_errors,
         )
+
+    async def _evaluate_litellm_test_case(
+        self,
+        model: str,
+        test_case: EvalTestCase,
+        system_instruction: str,
+        tools: list,
+        tools_called: list[ToolCallRecord],
+    ) -> EvalResult:
+        """Run a single evaluation scenario via ADK LlmAgent + LiteLlm."""
+        start_time = time.perf_counter()
+        try:
+            agent = LlmAgent(
+                name="EvalVestaAgent",
+                model=LiteLlm(
+                    model=model,
+                    drop_params=True,
+                    timeout=45.0,
+                    num_retries=2,
+                ),
+                instruction=system_instruction,
+                tools=tools,
+            )
+            runner = InMemoryRunner(agent=agent, app_name=_EVAL_APP_NAME)
+            session = await runner.session_service.create_session(
+                app_name=_EVAL_APP_NAME,
+                user_id="eval-user",
+            )
+            new_content = types.Content(
+                role="user",
+                parts=[types.Part(text=test_case.prompt)],
+            )
+
+            in_tokens = 0
+            out_tokens = 0
+            tot_tokens = 0
+            response_text = ""
+            saw_event = False
+
+            async def _run_agent() -> None:
+                nonlocal in_tokens, out_tokens, tot_tokens, response_text, saw_event
+                async for event in runner.run_async(
+                    user_id="eval-user",
+                    session_id=session.id,
+                    new_message=new_content,
+                ):
+                    saw_event = True
+                    usage = getattr(event, "usage_metadata", None)
+                    if usage is not None:
+                        p_tok = _safe_int(getattr(usage, "prompt_token_count", 0))
+                        c_tok = _safe_int(getattr(usage, "candidates_token_count", 0))
+                        t_tok = _safe_int(getattr(usage, "total_token_count", 0))
+                        in_tokens += p_tok
+                        out_tokens += c_tok
+                        tot_tokens += t_tok or (p_tok + c_tok)
+
+                    if (
+                        event.is_final_response()
+                        and event.content
+                        and event.content.parts
+                    ):
+                        text_parts = [
+                            p.text
+                            for p in event.content.parts
+                            if hasattr(p, "text") and p.text
+                        ]
+                        if text_parts:
+                            response_text = "\n".join(text_parts)
+
+            await asyncio.wait_for(_run_agent(), timeout=60.0)
+            latency = time.perf_counter() - start_time
+
+            return self._build_eval_result(
+                model=model,
+                test_case=test_case,
+                latency=latency,
+                in_tokens=in_tokens,
+                out_tokens=out_tokens,
+                tot_tokens=tot_tokens,
+                tools_called=tools_called,
+                response_text=response_text,
+                has_response=saw_event and bool(response_text or tools_called),
+                empty_error="No response events returned from ADK LiteLLM agent",
+            )
+        except Exception as e:
+            latency = time.perf_counter() - start_time
+            logger.exception("Evaluation error for model %s: %s", model, e)
+            return EvalResult(
+                model=model,
+                test_case_name=test_case.name,
+                success=False,
+                latency_seconds=round(latency, 3),
+                input_tokens=0,
+                output_tokens=0,
+                total_tokens=0,
+                estimated_cost_usd=0.0,
+                tools_called=tools_called,
+                response_text="",
+                error_message=str(e),
+                validation_errors=[f"API Exception: {str(e)}"],
+            )
 
     async def evaluate_single_test_case(
         self,
         model: str,
         test_case: EvalTestCase,
     ) -> EvalResult:
-        """Run a single test case against a specified model."""
+        """Run a single test case against a specified Gemini or LiteLLM model."""
         async with self.semaphore:
             tools_called: list[ToolCallRecord] = []
 
@@ -77,6 +260,33 @@ class GeminiModelEvaluator:
                 test_case.system_instruction_override
                 or self._build_system_instruction()
             )
+
+            if not is_gemini_model_name(model):
+                return await self._evaluate_litellm_test_case(
+                    model=model,
+                    test_case=test_case,
+                    system_instruction=system_instruction,
+                    tools=tools,
+                    tools_called=tools_called,
+                )
+
+            if self.client is None:
+                return EvalResult(
+                    model=model,
+                    test_case_name=test_case.name,
+                    success=False,
+                    latency_seconds=0.0,
+                    input_tokens=0,
+                    output_tokens=0,
+                    total_tokens=0,
+                    estimated_cost_usd=0.0,
+                    tools_called=[],
+                    response_text="",
+                    error_message="GOOGLE_API_KEY is required for Gemini model",
+                    validation_errors=[
+                        "API Exception: GOOGLE_API_KEY is required for Gemini model"
+                    ],
+                )
 
             # Configure thinking config: for Gemini 3 use thinking_level="LOW", for Gemini 2.5 use thinking_budget=0
             thinking_config = None
@@ -128,9 +338,9 @@ class GeminiModelEvaluator:
 
                 latency = time.perf_counter() - start_time
 
-                # Extract tool calls from response parts defensively
+                # Extract tool calls from response parts defensively only if AFC callback did not record any
                 candidates = getattr(response, "candidates", None) or []
-                if candidates:
+                if candidates and not tools_called:
                     content = getattr(candidates[0], "content", None)
                     parts = getattr(content, "parts", None) or []
                     for part in parts:
@@ -143,67 +353,24 @@ class GeminiModelEvaluator:
                             )
 
                 usage = getattr(response, "usage_metadata", None)
-                in_tokens = getattr(usage, "prompt_token_count", 0) if usage else 0
+                in_tokens = _safe_int(getattr(usage, "prompt_token_count", 0)) if usage else 0
                 out_tokens = (
-                    getattr(usage, "candidates_token_count", 0) if usage else 0
+                    _safe_int(getattr(usage, "candidates_token_count", 0)) if usage else 0
                 )
-                tot_tokens = getattr(usage, "total_token_count", 0) if usage else 0
-                cost = calculate_cost(model, in_tokens, out_tokens)
-
-                # Validation
-                validation_errors = []
-                called_tool_names = [tc.name for tc in tools_called]
-
-                if not candidates:
-                    validation_errors.append("No candidates returned in response")
-
-                # If no tools are expected, any tool called is a validation error
-                if not test_case.expected_tools and called_tool_names:
-                    validation_errors.append(
-                        f"Expected no tools to be called, but called: {called_tool_names}"
-                    )
-
-                for expected in test_case.expected_tools:
-                    if expected not in called_tool_names:
-                        validation_errors.append(
-                            f"Expected tool '{expected}' was not called (called: {called_tool_names})"
-                        )
-
-                for unexpected in test_case.unexpected_tools:
-                    if unexpected in called_tool_names:
-                        validation_errors.append(
-                            f"Unexpected tool '{unexpected}' was called"
-                        )
-
-                for tc_record in tools_called:
-                    if tc_record.name in test_case.tool_arg_validators:
-                        validator = test_case.tool_arg_validators[tc_record.name]
-                        if not validator(tc_record.args):
-                            validation_errors.append(
-                                f"Arguments for tool '{tc_record.name}' failed validation: {tc_record.args}"
-                            )
-
+                tot_tokens = _safe_int(getattr(usage, "total_token_count", 0)) if usage else 0
                 response_text = getattr(response, "text", "") or ""
-                for kw in test_case.expected_content_keywords:
-                    if kw.lower() not in response_text.lower():
-                        validation_errors.append(
-                            f"Expected keyword '{kw}' missing in response"
-                        )
 
-                success = len(validation_errors) == 0
-
-                return EvalResult(
+                return self._build_eval_result(
                     model=model,
-                    test_case_name=test_case.name,
-                    success=success,
-                    latency_seconds=round(latency, 3),
-                    input_tokens=in_tokens,
-                    output_tokens=out_tokens,
-                    total_tokens=tot_tokens,
-                    estimated_cost_usd=cost,
+                    test_case=test_case,
+                    latency=latency,
+                    in_tokens=in_tokens,
+                    out_tokens=out_tokens,
+                    tot_tokens=tot_tokens,
                     tools_called=tools_called,
                     response_text=response_text,
-                    validation_errors=validation_errors,
+                    has_response=bool(candidates),
+                    empty_error="No candidates returned in response",
                 )
 
             except Exception as e:
@@ -316,3 +483,6 @@ class GeminiModelEvaluator:
                 )
 
         return "\n".join(lines)
+
+
+ModelEvaluator = GeminiModelEvaluator
