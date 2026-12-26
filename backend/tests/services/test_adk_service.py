@@ -454,14 +454,33 @@ class TestModelResolutionAndFallback:
         assert 408 in model.retriable_status_codes
         assert 429 in model.retriable_status_codes
 
-    def test_single_gemini_returns_plain_string(self):
+    def test_single_gemini_returns_configured_gemini_with_timeout(self):
         fake = _make_fake_settings(
             GOOGLE_API_KEY="gai-test",
             GOOGLE_MODEL_NAME="gemini-test",
         )
         candidates = resolve_model_candidates(fake)
         assert candidates == ["gemini-test"]
-        assert build_adk_model(candidates, thinking_budget=0) == "gemini-test"
+        model = build_adk_model(candidates, thinking_budget=0, timeout=15.0)
+        assert isinstance(model, ConfiguredGemini)
+        assert model.model == "gemini-test"
+        assert model.client_kwargs["http_options"].timeout == 15000
+
+    def test_sync_provider_env_vars_replaces_empty_preserves_nonempty(self, monkeypatch):
+        from app.agents.common import sync_provider_env_vars
+
+        monkeypatch.setenv("CEREBRAS_API_KEY", "   ")
+        monkeypatch.setenv("GROQ_API_KEY", "existing-groq-key")
+        fake = _make_fake_settings(
+            CEREBRAS_API_KEY="from-settings-cerebras",
+            GROQ_API_KEY="from-settings-groq",
+        )
+        sync_provider_env_vars(fake)
+
+        import os
+
+        assert os.environ["CEREBRAS_API_KEY"] == "from-settings-cerebras"
+        assert os.environ["GROQ_API_KEY"] == "existing-groq-key"
 
     def test_explicit_primary_and_fallbacks_skip_uncredentialed(self):
         fake = _make_fake_settings(
@@ -485,6 +504,132 @@ class TestModelResolutionAndFallback:
         assert is_gemini_model_name("cerebras/gpt-oss-120b") is False
         assert is_gemini_model_name("groq/openai/gpt-oss-120b") is False
         assert is_gemini_model_name("openrouter/google/gemini-2.0-flash:free") is False
+
+    @pytest.mark.asyncio
+    async def test_process_chat_attributes_usage_per_model_across_failover(self, adk_svc):
+        """Token usage is attributed separately to each producing model on failover."""
+        db = AsyncMock()
+
+        mock_fc = MagicMock()
+        mock_fc.name = "get_weather_info"
+        mock_fc.args = {"city": "Kyiv"}
+
+        ev1 = MagicMock()
+        ev1.is_final_response.return_value = False
+        ev1.author = "VestaRootAgent"
+        ev1.model_version = "cerebras/gpt-oss-120b"
+        ev1.usage_metadata = MagicMock(
+            prompt_token_count=100,
+            candidates_token_count=20,
+            total_token_count=120,
+        )
+        ev1.content = MagicMock(parts=[MagicMock(function_call=mock_fc, text=None)])
+
+        ev2 = MagicMock()
+        ev2.is_final_response.return_value = True
+        ev2.author = "VestaRootAgent"
+        ev2.model_version = "groq/llama-3.3-70b-versatile"
+        ev2.usage_metadata = MagicMock(
+            prompt_token_count=150,
+            candidates_token_count=35,
+            total_token_count=185,
+        )
+        ev2.content = MagicMock(
+            parts=[MagicMock(function_call=None, text="Sunny in Kyiv!")]
+        )
+
+        mock_runner, _ = _make_runner_mock([ev1, ev2])
+
+        with (
+            patch("app.services.adk_service.create_tools", return_value={}),
+            patch("app.services.adk_service.create_root_agent") as mock_create_root,
+            patch(
+                "app.services.adk_service.build_personalized_prompt",
+                new_callable=AsyncMock,
+                return_value="prompt",
+            ),
+            patch("app.services.adk_service.InMemoryRunner", return_value=mock_runner),
+            patch.object(adk_svc, "_log_llm_usage") as mock_log_usage,
+        ):
+            mock_create_root.return_value = MagicMock(
+                name="VestaRootAgent", sub_agents=[]
+            )
+            result = await adk_svc.process_chat(
+                user_text="Weather?", history_records=[], user_id=1, db=db
+            )
+
+        assert result == "Sunny in Kyiv!"
+        assert mock_log_usage.call_count == 2
+        mock_log_usage.assert_any_call(
+            operation="process_chat",
+            resolved_model="cerebras/gpt-oss-120b",
+            prompt_tokens=100,
+            completion_tokens=20,
+            total_tokens=120,
+            tool_calls_count=1,
+        )
+        mock_log_usage.assert_any_call(
+            operation="process_chat",
+            resolved_model="groq/llama-3.3-70b-versatile",
+            prompt_tokens=150,
+            completion_tokens=35,
+            total_tokens=185,
+            tool_calls_count=0,
+        )
+
+    @pytest.mark.asyncio
+    async def test_process_chat_flushes_usage_when_later_turn_fails(self, adk_svc):
+        """Usage from completed turns is still logged if a subsequent turn raises."""
+        db = AsyncMock()
+        ev1 = MagicMock()
+        ev1.is_final_response.return_value = False
+        ev1.author = "VestaRootAgent"
+        ev1.model_version = "cerebras/gpt-oss-120b"
+        ev1.usage_metadata = MagicMock(
+            prompt_token_count=90,
+            candidates_token_count=10,
+            total_token_count=100,
+        )
+        ev1.content = MagicMock(parts=[])
+
+        mock_runner = MagicMock()
+        mock_session = MagicMock(id="s1")
+        mock_runner.session_service = AsyncMock()
+        mock_runner.session_service.create_session = AsyncMock(return_value=mock_session)
+
+        async def failing_run_async(**kwargs):
+            yield ev1
+            raise RuntimeError("mid-run failure")
+
+        mock_runner.run_async = failing_run_async
+
+        with (
+            patch("app.services.adk_service.create_tools", return_value={}),
+            patch("app.services.adk_service.create_root_agent") as mock_create_root,
+            patch(
+                "app.services.adk_service.build_personalized_prompt",
+                new_callable=AsyncMock,
+                return_value="prompt",
+            ),
+            patch("app.services.adk_service.InMemoryRunner", return_value=mock_runner),
+            patch.object(adk_svc, "_log_llm_usage") as mock_log_usage,
+        ):
+            mock_create_root.return_value = MagicMock(
+                name="VestaRootAgent", sub_agents=[]
+            )
+            with pytest.raises(RuntimeError, match="mid-run failure"):
+                await adk_svc.process_chat(
+                    user_text="Hi", history_records=[], user_id=1, db=db
+                )
+
+        mock_log_usage.assert_called_once_with(
+            operation="process_chat",
+            resolved_model="cerebras/gpt-oss-120b",
+            prompt_tokens=90,
+            completion_tokens=10,
+            total_tokens=100,
+            tool_calls_count=0,
+        )
 
 
 # ------------------------------------------------------------------ #

@@ -9,7 +9,12 @@ import warnings
 from google.adk.models import BaseLlm, FallbackModel
 from google.adk.models.google_llm import Gemini
 from google.adk.models.lite_llm import LiteLlm
-from google.genai.types import GenerateContentConfig, ThinkingConfig, ThinkingLevel
+from google.genai.types import (
+    GenerateContentConfig,
+    HttpOptions,
+    ThinkingConfig,
+    ThinkingLevel,
+)
 
 if TYPE_CHECKING:
     from google.adk.models.llm_request import LlmRequest
@@ -152,11 +157,15 @@ class ConfiguredGemini(Gemini):
 
 
 def sync_provider_env_vars(settings_obj: Any) -> None:
-    """Bridge pydantic Settings API keys into process env vars expected by ADK/LiteLLM."""
+    """Bridge pydantic Settings API keys into process env vars expected by ADK/LiteLLM.
+
+    Replaces empty or whitespace-only exported environment variables with the
+    configured Settings key while preserving any non-empty exported credentials.
+    """
     for env_key in _PROVIDER_ENV_KEYS:
         val = _clean_setting_str(getattr(settings_obj, env_key, ""))
-        if val:
-            os.environ.setdefault(env_key, val)
+        if val and not os.environ.get(env_key, "").strip():
+            os.environ[env_key] = val
 
 
 def _get_api_key(settings_obj: Any, env_key: str) -> str:
@@ -254,6 +263,22 @@ def resolve_model_candidates(
     return candidates
 
 
+def _build_gemini_instance(
+    model_id: str,
+    thinking_budget: int | None,
+    timeout: float,
+) -> ConfiguredGemini:
+    """Create a ConfiguredGemini instance with HTTP request timeout applied."""
+    client_kwargs: dict[str, Any] = {}
+    if timeout > 0:
+        client_kwargs["http_options"] = HttpOptions(timeout=int(timeout * 1000))
+    return ConfiguredGemini(
+        model=model_id,
+        thinking_budget=thinking_budget,
+        client_kwargs=client_kwargs,
+    )
+
+
 def build_adk_model(
     candidates: list[str],
     thinking_budget: int | None = None,
@@ -261,22 +286,24 @@ def build_adk_model(
 ) -> str | BaseLlm:
     """Build an ADK model or ``FallbackModel`` from ordered model IDs.
 
-    Single native Gemini models are returned as a plain string for compatibility
-    with existing ADK setups. Non-Gemini providers (including ``cerebras/*``,
-    which is absent from ADK's ``LLMRegistry._LAZY_PROVIDERS``) are always
-    wrapped in :class:`LiteLlm` with ``drop_params=True``.
+    Native Gemini models are wrapped in :class:`ConfiguredGemini` so both
+    per-model thinking configuration and HTTP timeouts are enforced.
+    Non-Gemini providers (including ``cerebras/*``, which is absent from ADK's
+    ``LLMRegistry._LAZY_PROVIDERS``) are always wrapped in :class:`LiteLlm`
+    with ``drop_params=True``.
     """
     if not candidates:
         raise ValueError("candidates must contain at least one model ID")
-
-    if len(candidates) == 1 and is_gemini_model_name(candidates[0]):
-        return candidates[0]
 
     instances: list[str | BaseLlm] = []
     for model_id in candidates:
         if is_gemini_model_name(model_id):
             instances.append(
-                ConfiguredGemini(model=model_id, thinking_budget=thinking_budget)
+                _build_gemini_instance(
+                    model_id=model_id,
+                    thinking_budget=thinking_budget,
+                    timeout=timeout,
+                )
             )
         else:
             instances.append(

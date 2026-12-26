@@ -18,8 +18,12 @@ from google.adk.models.lite_llm import LiteLlm
 from google.adk.runners import InMemoryRunner
 from google.genai import types
 
+from collections.abc import Callable
+from typing import Any
+
 from app.agents.common import (
     _clean_setting_str,
+    has_credentials_for_model,
     is_gemini_model_name,
     sync_provider_env_vars,
 )
@@ -37,6 +41,13 @@ from app.services.gemini_tools import build_system_instruction
 logger = logging.getLogger(__name__)
 
 _EVAL_APP_NAME = "vesta-eval"
+_CREDENTIAL_PROBE_MODELS: tuple[str, ...] = (
+    "gemini-3.5-flash",
+    "cerebras/gpt-oss-120b",
+    "groq/openai/gpt-oss-120b",
+    "openrouter/test",
+    "openai/gpt-4o",
+)
 
 
 def _safe_int(val: object) -> int:
@@ -59,15 +70,14 @@ class GeminiModelEvaluator:
             or _clean_setting_str(getattr(settings, "GOOGLE_API_KEY", ""))
             or os.environ.get("GOOGLE_API_KEY", "").strip()
         )
-        has_litellm_key = any(
-            _clean_setting_str(getattr(settings, key, ""))
-            or os.environ.get(key, "").strip()
-            for key in ("CEREBRAS_API_KEY", "GROQ_API_KEY", "OPENROUTER_API_KEY")
+        has_any_provider_key = bool(self.api_key) or any(
+            has_credentials_for_model(probe, settings)
+            for probe in _CREDENTIAL_PROBE_MODELS
         )
-        if not self.api_key and not has_litellm_key:
+        if not has_any_provider_key:
             raise ValueError(
                 "At least one provider API key must be configured "
-                "(GOOGLE_API_KEY, CEREBRAS_API_KEY, GROQ_API_KEY, or OPENROUTER_API_KEY)"
+                "(GOOGLE_API_KEY, CEREBRAS_API_KEY, GROQ_API_KEY, OPENROUTER_API_KEY, or OPENAI_API_KEY)"
             )
 
         self.client = genai.Client(api_key=self.api_key) if self.api_key else None
@@ -147,11 +157,18 @@ class GeminiModelEvaluator:
         model: str,
         test_case: EvalTestCase,
         system_instruction: str,
-        tools: list,
+        tools: list[Callable[..., Any]],
         tools_called: list[ToolCallRecord],
     ) -> EvalResult:
         """Run a single evaluation scenario via ADK LlmAgent + LiteLlm."""
         start_time = time.perf_counter()
+        in_tokens = 0
+        out_tokens = 0
+        tot_tokens = 0
+        response_text = ""
+        saw_event = False
+        terminal_error: str | None = None
+
         try:
             agent = LlmAgent(
                 name="EvalVestaAgent",
@@ -174,14 +191,8 @@ class GeminiModelEvaluator:
                 parts=[types.Part(text=test_case.prompt)],
             )
 
-            in_tokens = 0
-            out_tokens = 0
-            tot_tokens = 0
-            response_text = ""
-            saw_event = False
-
             async def _run_agent() -> None:
-                nonlocal in_tokens, out_tokens, tot_tokens, response_text, saw_event
+                nonlocal in_tokens, out_tokens, tot_tokens, response_text, saw_event, terminal_error
                 async for event in runner.run_async(
                     user_id="eval-user",
                     session_id=session.id,
@@ -196,6 +207,19 @@ class GeminiModelEvaluator:
                         in_tokens += p_tok
                         out_tokens += c_tok
                         tot_tokens += t_tok or (p_tok + c_tok)
+
+                    err_code = getattr(event, "error_code", None)
+                    err_msg = getattr(event, "error_message", None)
+                    has_err_code = (
+                        isinstance(err_code, (str, int))
+                        and not isinstance(err_code, bool)
+                        and bool(err_code)
+                    )
+                    has_err_msg = isinstance(err_msg, str) and bool(err_msg.strip())
+                    if has_err_code or has_err_msg:
+                        code_part = f"[{err_code}] " if has_err_code else ""
+                        msg_part = err_msg.strip() if has_err_msg else "Model returned an error event"
+                        terminal_error = f"{code_part}{msg_part}"
 
                     if (
                         event.is_final_response()
@@ -213,6 +237,23 @@ class GeminiModelEvaluator:
             await asyncio.wait_for(_run_agent(), timeout=60.0)
             latency = time.perf_counter() - start_time
 
+            if terminal_error:
+                resolved_total = tot_tokens or (in_tokens + out_tokens)
+                return EvalResult(
+                    model=model,
+                    test_case_name=test_case.name,
+                    success=False,
+                    latency_seconds=round(latency, 3),
+                    input_tokens=in_tokens,
+                    output_tokens=out_tokens,
+                    total_tokens=resolved_total,
+                    estimated_cost_usd=calculate_cost(model, in_tokens, out_tokens),
+                    tools_called=tools_called,
+                    response_text=response_text,
+                    error_message=terminal_error,
+                    validation_errors=[f"Model Error: {terminal_error}"],
+                )
+
             return self._build_eval_result(
                 model=model,
                 test_case=test_case,
@@ -228,20 +269,36 @@ class GeminiModelEvaluator:
         except Exception as e:
             latency = time.perf_counter() - start_time
             logger.exception("Evaluation error for model %s: %s", model, e)
+            resolved_total = tot_tokens or (in_tokens + out_tokens)
             return EvalResult(
                 model=model,
                 test_case_name=test_case.name,
                 success=False,
                 latency_seconds=round(latency, 3),
-                input_tokens=0,
-                output_tokens=0,
-                total_tokens=0,
-                estimated_cost_usd=0.0,
+                input_tokens=in_tokens,
+                output_tokens=out_tokens,
+                total_tokens=resolved_total,
+                estimated_cost_usd=calculate_cost(model, in_tokens, out_tokens),
                 tools_called=tools_called,
-                response_text="",
+                response_text=response_text,
                 error_message=str(e),
                 validation_errors=[f"API Exception: {str(e)}"],
             )
+        finally:
+            if in_tokens or out_tokens or tot_tokens:
+                logger.info(
+                    "Eval LLM usage",
+                    extra={
+                        "json_fields": {
+                            "event": "eval_llm_usage",
+                            "model": model,
+                            "test_case": test_case.name,
+                            "prompt_tokens": in_tokens,
+                            "completion_tokens": out_tokens,
+                            "total_tokens": tot_tokens or (in_tokens + out_tokens),
+                        }
+                    },
+                )
 
     async def evaluate_single_test_case(
         self,

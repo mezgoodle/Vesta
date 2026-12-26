@@ -191,11 +191,8 @@ class ADKService:
 
             # 5. Run the root agent with the new user message
             final_response = ""
-            prompt_tokens = 0
-            completion_tokens = 0
-            total_tokens = 0
-            tool_calls_count = 0
-            resolved_model = self.model
+            usage_by_model: dict[str, dict[str, int]] = {}
+            tool_calls_by_model: dict[str, int] = {}
 
             new_content = types.Content(
                 role="user",
@@ -206,54 +203,70 @@ class ADKService:
                 a.name for a in getattr(root_agent, "sub_agents", []) or []
             }
 
-            async for event in runner.run_async(
-                user_id=adk_user_id,
-                session_id=session.id,
-                new_message=new_content,
-            ):
-                # Log agent delegations if any sub-agents exist
-                if event.author and event.author in sub_agent_names:
-                    self._log_agent_delegation(event.author)
+            try:
+                async for event in runner.run_async(
+                    user_id=adk_user_id,
+                    session_id=session.id,
+                    new_message=new_content,
+                ):
+                    # Log agent delegations if any sub-agents exist
+                    if event.author and event.author in sub_agent_names:
+                        self._log_agent_delegation(event.author)
 
-                # Track resolved model version and token usage metadata
-                event_model = getattr(event, "model_version", None)
-                if isinstance(event_model, str) and event_model:
-                    resolved_model = event_model
+                    # Attribute token usage and tool calls to the event's producing model
+                    event_model = getattr(event, "model_version", None)
+                    producing_model = (
+                        event_model
+                        if isinstance(event_model, str) and event_model
+                        else self.model
+                    )
 
-                usage = getattr(event, "usage_metadata", None)
-                if usage is not None:
-                    p_tok = _safe_int(getattr(usage, "prompt_token_count", 0))
-                    c_tok = _safe_int(getattr(usage, "candidates_token_count", 0))
-                    t_tok = _safe_int(getattr(usage, "total_token_count", 0))
-                    prompt_tokens += p_tok
-                    completion_tokens += c_tok
-                    total_tokens += t_tok or (p_tok + c_tok)
+                    usage = getattr(event, "usage_metadata", None)
+                    if usage is not None:
+                        p_tok = _safe_int(getattr(usage, "prompt_token_count", 0))
+                        c_tok = _safe_int(getattr(usage, "candidates_token_count", 0))
+                        t_tok = _safe_int(getattr(usage, "total_token_count", 0))
+                        if p_tok or c_tok or t_tok:
+                            bucket = usage_by_model.setdefault(
+                                producing_model,
+                                {
+                                    "prompt_tokens": 0,
+                                    "completion_tokens": 0,
+                                    "total_tokens": 0,
+                                },
+                            )
+                            bucket["prompt_tokens"] += p_tok
+                            bucket["completion_tokens"] += c_tok
+                            bucket["total_tokens"] += t_tok or (p_tok + c_tok)
 
-                # Log tool calls if present
-                if event.content and event.content.parts:
-                    for part in event.content.parts:
-                        if hasattr(part, "function_call") and part.function_call:
-                            tool_calls_count += 1
-                            self._log_function_call(part.function_call)
+                    # Log tool calls if present
+                    if event.content and event.content.parts:
+                        for part in event.content.parts:
+                            if hasattr(part, "function_call") and part.function_call:
+                                tool_calls_by_model[producing_model] = (
+                                    tool_calls_by_model.get(producing_model, 0) + 1
+                                )
+                                self._log_function_call(part.function_call)
 
-                # Capture the final text response
-                if event.is_final_response() and event.content and event.content.parts:
-                    text_parts = [
-                        p.text
-                        for p in event.content.parts
-                        if hasattr(p, "text") and p.text
-                    ]
-                    if text_parts:
-                        final_response = "\n".join(text_parts)
-
-            self._log_llm_usage(
-                operation="process_chat",
-                resolved_model=resolved_model,
-                prompt_tokens=prompt_tokens,
-                completion_tokens=completion_tokens,
-                total_tokens=total_tokens,
-                tool_calls_count=tool_calls_count,
-            )
+                    # Capture the final text response
+                    if (
+                        event.is_final_response()
+                        and event.content
+                        and event.content.parts
+                    ):
+                        text_parts = [
+                            p.text
+                            for p in event.content.parts
+                            if hasattr(p, "text") and p.text
+                        ]
+                        if text_parts:
+                            final_response = "\n".join(text_parts)
+            finally:
+                self._flush_usage_logs(
+                    operation="process_chat",
+                    usage_by_model=usage_by_model,
+                    tool_calls_by_model=tool_calls_by_model,
+                )
 
             if final_response:
                 return final_response
@@ -302,6 +315,7 @@ class ADKService:
             f"Write an updated, concise summary including all important facts and context."
         )
 
+        usage_by_model: dict[str, dict[str, int]] = {}
         try:
             summary_agent = create_summary_agent(
                 model=self.summary_adk_model,
@@ -323,46 +337,56 @@ class ADKService:
             )
 
             final_response = ""
-            prompt_tokens = 0
-            completion_tokens = 0
-            total_tokens = 0
-            resolved_model = self.model
 
-            async for event in runner.run_async(
-                user_id="system-summary",
-                session_id=session.id,
-                new_message=new_content,
-            ):
-                event_model = getattr(event, "model_version", None)
-                if isinstance(event_model, str) and event_model:
-                    resolved_model = event_model
+            try:
+                async for event in runner.run_async(
+                    user_id="system-summary",
+                    session_id=session.id,
+                    new_message=new_content,
+                ):
+                    event_model = getattr(event, "model_version", None)
+                    producing_model = (
+                        event_model
+                        if isinstance(event_model, str) and event_model
+                        else self.model
+                    )
 
-                usage = getattr(event, "usage_metadata", None)
-                if usage is not None:
-                    p_tok = _safe_int(getattr(usage, "prompt_token_count", 0))
-                    c_tok = _safe_int(getattr(usage, "candidates_token_count", 0))
-                    t_tok = _safe_int(getattr(usage, "total_token_count", 0))
-                    prompt_tokens += p_tok
-                    completion_tokens += c_tok
-                    total_tokens += t_tok or (p_tok + c_tok)
+                    usage = getattr(event, "usage_metadata", None)
+                    if usage is not None:
+                        p_tok = _safe_int(getattr(usage, "prompt_token_count", 0))
+                        c_tok = _safe_int(getattr(usage, "candidates_token_count", 0))
+                        t_tok = _safe_int(getattr(usage, "total_token_count", 0))
+                        if p_tok or c_tok or t_tok:
+                            bucket = usage_by_model.setdefault(
+                                producing_model,
+                                {
+                                    "prompt_tokens": 0,
+                                    "completion_tokens": 0,
+                                    "total_tokens": 0,
+                                },
+                            )
+                            bucket["prompt_tokens"] += p_tok
+                            bucket["completion_tokens"] += c_tok
+                            bucket["total_tokens"] += t_tok or (p_tok + c_tok)
 
-                if event.is_final_response() and event.content and event.content.parts:
-                    text_parts = [
-                        p.text
-                        for p in event.content.parts
-                        if hasattr(p, "text") and p.text
-                    ]
-                    if text_parts:
-                        final_response = "\n".join(text_parts)
-
-            self._log_llm_usage(
-                operation="session_summary",
-                resolved_model=resolved_model,
-                prompt_tokens=prompt_tokens,
-                completion_tokens=completion_tokens,
-                total_tokens=total_tokens,
-                tool_calls_count=0,
-            )
+                    if (
+                        event.is_final_response()
+                        and event.content
+                        and event.content.parts
+                    ):
+                        text_parts = [
+                            p.text
+                            for p in event.content.parts
+                            if hasattr(p, "text") and p.text
+                        ]
+                        if text_parts:
+                            final_response = "\n".join(text_parts)
+            finally:
+                self._flush_usage_logs(
+                    operation="session_summary",
+                    usage_by_model=usage_by_model,
+                    tool_calls_by_model={},
+                )
 
             return final_response or fallback_summary
 
@@ -431,6 +455,28 @@ class ADKService:
                 }
             },
         )
+
+    def _flush_usage_logs(
+        self,
+        operation: str,
+        usage_by_model: dict[str, dict[str, int]],
+        tool_calls_by_model: dict[str, int],
+    ) -> None:
+        """Emit one structured usage log per model that produced events."""
+        all_models = list(dict.fromkeys([*usage_by_model.keys(), *tool_calls_by_model.keys()]))
+        for producing_model in all_models:
+            bucket = usage_by_model.get(
+                producing_model,
+                {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
+            )
+            self._log_llm_usage(
+                operation=operation,
+                resolved_model=producing_model,
+                prompt_tokens=bucket["prompt_tokens"],
+                completion_tokens=bucket["completion_tokens"],
+                total_tokens=bucket["total_tokens"],
+                tool_calls_count=tool_calls_by_model.get(producing_model, 0),
+            )
 
     def _log_llm_usage(
         self,
