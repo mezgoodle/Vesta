@@ -7,6 +7,7 @@ import pytest
 
 from app.schemas.calendar import CalendarEventCreate
 from app.services.gemini_tools import (
+    build_personalized_prompt,
     build_system_instruction,
     create_tools,
     flatten_tools,
@@ -69,6 +70,56 @@ class TestGetWeatherInfo:
 
             result = await weather_tool(city="London")
             assert "Unable to fetch weather" in result
+
+    @pytest.mark.asyncio
+    async def test_uses_user_saved_city_when_city_omitted(self, tools):
+        tool_groups, db = tools
+        weather_tool = tool_groups["weather"][0]
+
+        mock_db_result = MagicMock()
+        mock_db_result.scalar_one_or_none.return_value = "Lviv"
+        db.execute.return_value = mock_db_result
+
+        with patch("app.services.gemini_tools.OpenMeteoService") as MockOpenMeteo:
+            mock_service = AsyncMock()
+            MockOpenMeteo.return_value = mock_service
+
+            mock_weather = MagicMock()
+            mock_weather.city_name = "Lviv"
+            mock_weather.current_temp = 12.0
+            mock_weather.current_conditions = "Cloudy"
+            mock_weather.daily_forecasts = []
+            mock_service.get_weather.return_value = mock_weather
+
+            result = await weather_tool(days=3)
+
+            assert "Lviv" in result
+            mock_service.get_weather.assert_called_with(city="Lviv", days=3)
+
+    @pytest.mark.asyncio
+    async def test_falls_back_to_kyiv_when_city_omitted_and_user_has_no_city(self, tools):
+        tool_groups, db = tools
+        weather_tool = tool_groups["weather"][0]
+
+        mock_db_result = MagicMock()
+        mock_db_result.scalar_one_or_none.return_value = None
+        db.execute.return_value = mock_db_result
+
+        with patch("app.services.gemini_tools.OpenMeteoService") as MockOpenMeteo:
+            mock_service = AsyncMock()
+            MockOpenMeteo.return_value = mock_service
+
+            mock_weather = MagicMock()
+            mock_weather.city_name = "Kyiv"
+            mock_weather.current_temp = 5.0
+            mock_weather.current_conditions = "Clear"
+            mock_weather.daily_forecasts = []
+            mock_service.get_weather.return_value = mock_weather
+
+            result = await weather_tool()
+
+            assert "Kyiv" in result
+            mock_service.get_weather.assert_called_with(city="Kyiv", days=7)
 
 
 # ------------------------------------------------------------------ #
@@ -352,6 +403,23 @@ class TestBuildSystemInstruction:
         assert "get_tasks_tool()" in result
         assert "TELEGRAM HTML FORMATTING RULES" in result
         assert result.count("TELEGRAM HTML FORMATTING RULES") == 1
+
+    @pytest.mark.asyncio
+    async def test_personalized_prompt_injects_user_city(self):
+        db = AsyncMock()
+        mock_db_result = MagicMock()
+        mock_db_result.scalar_one_or_none.return_value = "Odesa"
+        db.execute.return_value = mock_db_result
+
+        with patch(
+            "app.services.gemini_tools.crud_user_fact.get_by_user_id",
+            new_callable=AsyncMock,
+            return_value=[],
+        ):
+            result = await build_personalized_prompt(db=db, user_id=42)
+
+        assert "User's Location: Odesa (default for weather)." in result
+        assert "default location (Odesa)" in result
 
 
 class TestFlattenTools:

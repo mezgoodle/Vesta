@@ -19,9 +19,11 @@ import logging
 from collections.abc import Callable
 from zoneinfo import ZoneInfo
 
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.crud.crud_facts import user_fact as crud_user_fact
+from app.models.user import User
 from app.schemas.calendar import CalendarEventCreate, CalendarEventUpdate
 from app.schemas.user_facts import FactCreate
 from app.services.gmail_service import GmailService
@@ -31,6 +33,18 @@ from app.services.knowledge import KnowledgeService
 from app.services.open_meteo_service import OpenMeteoService
 
 logger = logging.getLogger(__name__)
+
+
+async def _get_user_city(db: AsyncSession, user_id: int) -> str | None:
+    """Fetch the user's saved default city from the users table, if set."""
+    try:
+        result = await db.execute(select(User.city_name).where(User.id == user_id))
+        city = result.scalar_one_or_none()
+        if isinstance(city, str) and city.strip():
+            return city.strip()
+    except Exception:
+        logger.exception("Failed to fetch city_name for user %s", user_id)
+    return None
 
 
 def create_tools(
@@ -56,25 +70,30 @@ def create_tools(
     # Weather tool                                                        #
     # ------------------------------------------------------------------ #
 
-    async def get_weather_info(city: str, days: int = 7) -> str:
+    async def get_weather_info(city: str = "", days: int = 7) -> str:
         """
         Get the current weather and forecast for a specific city for up to 14 days. Use this for ANY weather-related questions.
 
         CRITICAL: ALWAYS translate the city name to English before calling this tool (e.g., 'Київ' -> 'Kyiv', 'Львів' -> 'Lviv'). Open-Meteo geocoding fails with Cyrillic.
+        If the user does not specify a city, pass an empty string or their default city from User's Location — the tool will automatically fall back to the user's saved city in the database.
 
         Args:
-            city: The name of the city IN ENGLISH to get weather for (e.g., 'London', 'New York', 'Tokyo', 'Kyiv').
+            city: The name of the city IN ENGLISH to get weather for (e.g., 'London', 'New York', 'Tokyo', 'Kyiv'). Leave empty to use the user's saved default city.
             days: Number of days to look ahead for forecast. Default is 7 days, up to 14 days.
 
         Returns:
             A formatted string with current weather and daily forecast.
         """
+        resolved_city = city.strip() if isinstance(city, str) else ""
+        if not resolved_city:
+            resolved_city = (await _get_user_city(db, user_id)) or "Kyiv"
+
         try:
             days = max(1, min(int(days), 14))
             open_meteo_service = OpenMeteoService()
             try:
                 weather_data = await open_meteo_service.get_weather(
-                    city=city, days=days
+                    city=resolved_city, days=days
                 )
                 result = (
                     f"Current weather in {weather_data.city_name}: "
@@ -87,8 +106,8 @@ def create_tools(
             finally:
                 await open_meteo_service.close()
         except Exception:
-            logger.exception("Weather API error for %s", city)
-            return f"Unable to fetch weather data for {city}."
+            logger.exception("Weather API error for %s", resolved_city)
+            return f"Unable to fetch weather data for {resolved_city}."
 
     # ------------------------------------------------------------------ #
     # Calendar tools                                                      #
@@ -650,6 +669,7 @@ def flatten_tools(tool_groups: dict[str, list[Callable]]) -> list[Callable]:
 def build_system_instruction(
     session_summary: str | None = None,
     current_time_str: str | None = None,
+    user_city: str | None = None,
 ) -> str:
     """
     Build the dynamic system instruction for the unified Vesta agent.
@@ -659,6 +679,7 @@ def build_system_instruction(
     Args:
         session_summary: Optional rolling summary of the conversation so far.
         current_time_str: Optional current date/time context.
+        user_city: Optional user's default city from the database.
 
     Returns:
         The full system instruction string.
@@ -670,13 +691,19 @@ def build_system_instruction(
         now = datetime.datetime.now(tz)
         current_time_str = now.strftime("%Y-%m-%d %H:%M (%A)")
 
+    default_location = (
+        user_city.strip()
+        if isinstance(user_city, str) and user_city.strip()
+        else "Kyiv, Ukraine"
+    )
+
     dynamic_system_instruction = (
         f"{settings.SYSTEM_INSTRUCTION}\n"
         f"Current Date and Time: {current_time_str}.\n"
-        f"User's Location: Ukraine (default for weather).\n"
+        f"User's Location: {default_location} (default for weather).\n"
         f"--- TOOL & CAPABILITY GUIDELINES ---\n"
         f"1. Direct Conversation: For greetings, casual chat, or general knowledge questions that do not need personal data or live weather, respond directly without calling any tools.\n"
-        f"2. Weather: Use `get_weather_info` for current weather and forecasts (up to 14 days). ALWAYS translate city names to English (e.g., 'Київ' -> 'Kyiv'). If the location is ambiguous, default to Ukraine (Kyiv). Use `days=1` for today.\n"
+        f"2. Weather: Use `get_weather_info` for current weather and forecasts (up to 14 days). ALWAYS translate city names to English (e.g., 'Київ' -> 'Kyiv'). If the user does not specify a city, use their default location ({default_location}) or omit the city parameter. Use `days=1` for today.\n"
         f"3. Calendar: Use `get_calendar_events` to view events, `schedule_event_tool` to create events with ISO 8601 `YYYY-MM-DDTHH:MM:SS` start time (Europe/Kyiv), and `update_calendar_event_tool` / `delete_calendar_event_tool` to modify or delete events. If you don't know the event ID, call `get_calendar_events` first; if multiple events match, ask the user for clarification before modifying or deleting.\n"
         f"4. Tasks: Use `get_tasks_tool`, `create_task_tool`, `complete_task_tool`, and `delete_task_tool` for Google Tasks / to-do items. If you don't know the task ID, call `get_tasks_tool` first.\n"
         f"5. Email: Use `check_emails` to search and read Gmail messages. Extract key points, important dates, amounts, and Action Items into concise, structured summaries.\n"
@@ -719,9 +746,11 @@ async def build_personalized_prompt(
     Returns:
         The full system instruction string with personalized memory injected.
     """
+    user_city = await _get_user_city(db, user_id)
     base_instruction = build_system_instruction(
         session_summary=session_summary,
         current_time_str=current_time_str,
+        user_city=user_city,
     )
 
     try:

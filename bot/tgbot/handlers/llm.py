@@ -1,6 +1,9 @@
 import base64
+import logging
+import re
 
 from aiogram import F, Router
+from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command
 from aiogram.fsm.context import FSMContext
 from aiogram.types import BufferedInputFile, Message
@@ -16,6 +19,28 @@ from tgbot.states.states import ChatMessage
 router = Router()
 router.message.filter(IsApprovedUserFilter())
 dp.include_router(router)
+
+logger = logging.getLogger(__name__)
+
+
+def sanitize_telegram_html(text: str) -> str:
+    """Convert common HTML tags unsupported by Telegram into Telegram-safe HTML.
+
+    Telegram HTML supports ``<b>``, ``<i>``, ``<u>``, ``<s>``, ``<code>``,
+    ``<pre>``, ``<a>``, ``<blockquote>``, and ``<tg-spoiler>``, but rejects
+    block/list tags like ``<ul>``, ``<ol>``, ``<li>``, ``<p>``, ``<br>``, and
+    ``<h1>``-``<h6>`` with ``TelegramBadRequest``.
+    """
+    cleaned = re.sub(r"</?(?:ul|ol)\b[^>]*>", "\n", text, flags=re.IGNORECASE)
+    cleaned = re.sub(r"<li\b[^>]*>\s*", "• ", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"</li>", "\n", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"<br\s*/?>", "\n", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"<p\b[^>]*>", "", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"</p>", "\n\n", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"<h[1-6]\b[^>]*>", "<b>", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"</h[1-6]>", "</b>\n", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
+    return cleaned.strip()
 
 
 @router.message(Command("reset"))
@@ -99,7 +124,14 @@ async def _process_llm_request(
         voice = BufferedInputFile(voice_audio, filename="speech.ogg")
         await message.answer_voice(voice)
 
-    await message.answer(llm_response)
+    formatted_response = sanitize_telegram_html(llm_response)
+    try:
+        await message.answer(formatted_response)
+    except TelegramBadRequest as exc:
+        logger.warning(
+            "Telegram rejected HTML response (%s); retrying as plain text", exc
+        )
+        await message.answer(formatted_response, parse_mode=None)
 
     session_title = session_title or response.get("session_title")
     session_id = session_id or response.get("session_id")

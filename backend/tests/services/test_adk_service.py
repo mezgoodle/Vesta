@@ -832,3 +832,46 @@ class TestSanitizingLiteLLMClient:
         model = build_adk_model(["cerebras/gpt-oss-120b"])
         assert isinstance(model, LiteLlm)
         assert isinstance(model.llm_client, SanitizingLiteLLMClient)
+
+    @pytest.mark.asyncio
+    async def test_process_chat_excludes_thought_parts_from_final_response(self, adk_svc):
+        """Internal reasoning parts (thought=True) must not leak into the final reply."""
+        db = AsyncMock()
+
+        thought_part = MagicMock()
+        thought_part.text = "We need to respond to user greeting. Use HTML."
+        thought_part.thought = True
+        thought_part.function_call = None
+
+        answer_part = MagicMock()
+        answer_part.text = "Привіт! Чим можу допомогти?"
+        answer_part.thought = False
+        answer_part.function_call = None
+
+        mock_event = MagicMock()
+        mock_event.is_final_response.return_value = True
+        mock_event.author = "VestaRootAgent"
+        mock_event.model_version = "cerebras/gpt-oss-120b"
+        mock_event.usage_metadata = None
+        mock_event.content = MagicMock(parts=[thought_part, answer_part])
+
+        mock_runner, _ = _make_runner_mock([mock_event])
+
+        with (
+            patch("app.services.adk_service.create_tools", return_value={}),
+            patch("app.services.adk_service.create_root_agent") as mock_create_root,
+            patch(
+                "app.services.adk_service.build_personalized_prompt",
+                new_callable=AsyncMock,
+                return_value="prompt",
+            ),
+            patch("app.services.adk_service.InMemoryRunner", return_value=mock_runner),
+        ):
+            mock_create_root.return_value = MagicMock(
+                name="VestaRootAgent", sub_agents=[]
+            )
+            result = await adk_svc.process_chat(
+                user_text="привіт", history_records=[], user_id=1, db=db
+            )
+
+        assert result == "Привіт! Чим можу допомогти?"

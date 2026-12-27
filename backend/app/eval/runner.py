@@ -228,7 +228,9 @@ class GeminiModelEvaluator:
                         text_parts = [
                             p.text
                             for p in event.content.parts
-                            if hasattr(p, "text") and p.text
+                            if hasattr(p, "text")
+                            and p.text
+                            and getattr(p, "thought", None) is not True
                         ]
                         if text_parts:
                             response_text = "\n".join(text_parts)

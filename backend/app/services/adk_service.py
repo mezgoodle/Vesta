@@ -51,6 +51,22 @@ def _safe_int(val: object) -> int:
     return val if isinstance(val, int) and not isinstance(val, bool) else 0
 
 
+def _extract_visible_text(parts: list) -> str:
+    """Extract non-thought text from ADK content parts.
+
+    Reasoning models (e.g. Cerebras ``gpt-oss-120b``, Gemini thinking models)
+    emit internal chain-of-thought parts with ``thought=True`` alongside the
+    user-facing answer. Exclude those parts so internal reasoning never leaks
+    into chat replies, summaries, or persisted history.
+    """
+    text_parts = [
+        p.text
+        for p in parts
+        if hasattr(p, "text") and p.text and getattr(p, "thought", None) is not True
+    ]
+    return "\n".join(text_parts)
+
+
 class ADKService:
     """Service for interacting with the Vesta single-agent system via Google ADK."""
 
@@ -254,13 +270,9 @@ class ADKService:
                         and event.content
                         and event.content.parts
                     ):
-                        text_parts = [
-                            p.text
-                            for p in event.content.parts
-                            if hasattr(p, "text") and p.text
-                        ]
-                        if text_parts:
-                            final_response = "\n".join(text_parts)
+                        visible_text = _extract_visible_text(event.content.parts)
+                        if visible_text:
+                            final_response = visible_text
             finally:
                 self._flush_usage_logs(
                     operation="process_chat",
@@ -374,13 +386,9 @@ class ADKService:
                         and event.content
                         and event.content.parts
                     ):
-                        text_parts = [
-                            p.text
-                            for p in event.content.parts
-                            if hasattr(p, "text") and p.text
-                        ]
-                        if text_parts:
-                            final_response = "\n".join(text_parts)
+                        visible_text = _extract_visible_text(event.content.parts)
+                        if visible_text:
+                            final_response = visible_text
             finally:
                 self._flush_usage_logs(
                     operation="session_summary",
