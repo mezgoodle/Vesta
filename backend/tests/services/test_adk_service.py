@@ -770,7 +770,9 @@ class TestAgentThinkingBudget:
 
 class TestSanitizingLiteLLMClient:
     @pytest.mark.asyncio
-    async def test_strips_reasoning_content_for_cerebras_without_mutating_input(self):
+    async def test_strips_reasoning_content_for_cerebras_without_mutating_input(
+        self,
+    ) -> None:
         client = SanitizingLiteLLMClient()
         original_messages = [
             {"role": "system", "content": "You are Vesta."},
@@ -803,7 +805,7 @@ class TestSanitizingLiteLLMClient:
         assert "reasoning_content" in original_messages[2]
 
     @pytest.mark.asyncio
-    async def test_preserves_reasoning_content_for_non_cerebras_models(self):
+    async def test_preserves_reasoning_content_for_non_cerebras_models(self) -> None:
         client = SanitizingLiteLLMClient()
         original_messages = [
             {"role": "user", "content": "Hi"},
@@ -828,13 +830,51 @@ class TestSanitizingLiteLLMClient:
         sent_messages = mock_super.call_args.kwargs["messages"]
         assert sent_messages[1]["reasoning_content"] == "Internal thought"
 
-    def test_build_adk_model_attaches_sanitizing_client_to_litellm(self):
+    def test_sync_completion_strips_reasoning_content_for_cerebras_prefix_and_provider(
+        self,
+    ) -> None:
+        client = SanitizingLiteLLMClient()
+        original_messages = [
+            {"role": "user", "content": "Hi"},
+            {
+                "role": "assistant",
+                "content": "Hello",
+                "reasoning_content": "Internal thought",
+            },
+        ]
+
+        with patch(
+            "google.adk.models.lite_llm.LiteLLMClient.completion",
+            return_value="ok",
+        ) as mock_super:
+            client.completion(
+                model="cerebras/gpt-oss-120b",
+                messages=original_messages,
+                tools=[],
+            )
+            sent_by_prefix = mock_super.call_args.kwargs["messages"]
+            assert "reasoning_content" not in sent_by_prefix[1]
+            assert "reasoning_content" in original_messages[1]
+
+            client.completion(
+                model="gpt-oss-120b",
+                messages=original_messages,
+                tools=[],
+                custom_llm_provider="cerebras",
+            )
+            sent_by_provider = mock_super.call_args.kwargs["messages"]
+            assert "reasoning_content" not in sent_by_provider[1]
+            assert "reasoning_content" in original_messages[1]
+
+    def test_build_adk_model_attaches_sanitizing_client_to_litellm(self) -> None:
         model = build_adk_model(["cerebras/gpt-oss-120b"])
         assert isinstance(model, LiteLlm)
         assert isinstance(model.llm_client, SanitizingLiteLLMClient)
 
     @pytest.mark.asyncio
-    async def test_process_chat_excludes_thought_parts_from_final_response(self, adk_svc):
+    async def test_process_chat_excludes_thought_parts_from_final_response(
+        self, adk_svc
+    ) -> None:
         """Internal reasoning parts (thought=True) must not leak into the final reply."""
         db = AsyncMock()
 

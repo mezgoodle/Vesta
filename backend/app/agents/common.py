@@ -161,11 +161,20 @@ def sync_provider_env_vars(settings_obj: Any) -> None:
 
     Replaces empty or whitespace-only exported environment variables with the
     configured Settings key while preserving any non-empty exported credentials.
+    Also bridges ``OPENAI_API_KEY`` when it is a real key (excluding ``"test-key"``).
     """
     for env_key in _PROVIDER_ENV_KEYS:
         val = _clean_setting_str(getattr(settings_obj, env_key, ""))
         if val and not os.environ.get(env_key, "").strip():
             os.environ[env_key] = val
+
+    openai_val = _clean_setting_str(getattr(settings_obj, "OPENAI_API_KEY", ""))
+    if (
+        openai_val
+        and openai_val != "test-key"
+        and not os.environ.get("OPENAI_API_KEY", "").strip()
+    ):
+        os.environ["OPENAI_API_KEY"] = openai_val
 
 
 def _get_api_key(settings_obj: Any, env_key: str) -> str:

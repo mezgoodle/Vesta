@@ -304,10 +304,17 @@ async def test_evaluator_litellm_model_via_adk_runner() -> None:
 
 
 def test_evaluator_accepts_openai_api_key_only(monkeypatch: Any) -> None:
-    """Evaluator accepts OPENAI_API_KEY consistent with has_credentials_for_model."""
+    """Evaluator accepts and bridges OPENAI_API_KEY consistent with has_credentials_for_model."""
+    import os
     from unittest.mock import patch
 
-    for key in ("GOOGLE_API_KEY", "CEREBRAS_API_KEY", "GROQ_API_KEY", "OPENROUTER_API_KEY"):
+    for key in (
+        "GOOGLE_API_KEY",
+        "CEREBRAS_API_KEY",
+        "GROQ_API_KEY",
+        "OPENROUTER_API_KEY",
+        "OPENAI_API_KEY",
+    ):
         monkeypatch.delenv(key, raising=False)
 
     fake_settings = MagicMock(
@@ -320,6 +327,21 @@ def test_evaluator_accepts_openai_api_key_only(monkeypatch: Any) -> None:
     with patch("app.eval.runner.settings", fake_settings):
         evaluator = GeminiModelEvaluator(api_key=None)
         assert evaluator.client is None
+        assert os.environ.get("OPENAI_API_KEY") == "sk-real-openai-key"
+
+    # Default placeholder "test-key" must not be bridged into process env
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    from app.agents.common import sync_provider_env_vars
+
+    fake_placeholder_settings = MagicMock(
+        GOOGLE_API_KEY="",
+        CEREBRAS_API_KEY="",
+        GROQ_API_KEY="",
+        OPENROUTER_API_KEY="",
+        OPENAI_API_KEY="test-key",
+    )
+    sync_provider_env_vars(fake_placeholder_settings)
+    assert "OPENAI_API_KEY" not in os.environ
 
 
 async def test_evaluator_litellm_rejects_terminal_error_event() -> None:
