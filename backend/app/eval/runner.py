@@ -14,7 +14,6 @@ import time
 
 from google import genai
 from google.adk.agents import LlmAgent
-from google.adk.models.lite_llm import LiteLlm
 from google.adk.runners import InMemoryRunner
 from google.genai import types
 
@@ -23,6 +22,7 @@ from typing import Any
 
 from app.agents.common import (
     _clean_setting_str,
+    build_litellm_instance,
     has_credentials_for_model,
     is_gemini_model_name,
     sync_provider_env_vars,
@@ -172,9 +172,8 @@ class GeminiModelEvaluator:
         try:
             agent = LlmAgent(
                 name="EvalVestaAgent",
-                model=LiteLlm(
-                    model=model,
-                    drop_params=True,
+                model=build_litellm_instance(
+                    model_id=model,
                     timeout=45.0,
                     num_retries=2,
                 ),

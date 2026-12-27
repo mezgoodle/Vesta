@@ -9,6 +9,7 @@ import pytest
 
 from app.agents.common import (
     ConfiguredGemini,
+    SanitizingLiteLLMClient,
     build_adk_model,
     build_agent_generate_content_config,
     build_thinking_config,
@@ -760,3 +761,74 @@ class TestAgentThinkingBudget:
         assert (
             fake_request.config.thinking_config.thinking_level == ThinkingLevel.MINIMAL
         )
+
+
+# ------------------------------------------------------------------ #
+# SanitizingLiteLLMClient (Cerebras reasoning_content workaround)     #
+# ------------------------------------------------------------------ #
+
+
+class TestSanitizingLiteLLMClient:
+    @pytest.mark.asyncio
+    async def test_strips_reasoning_content_for_cerebras_without_mutating_input(self):
+        client = SanitizingLiteLLMClient()
+        original_messages = [
+            {"role": "system", "content": "You are Vesta."},
+            {"role": "user", "content": "Weather in Kyiv?"},
+            {
+                "role": "assistant",
+                "content": None,
+                "reasoning_content": "I should call get_weather_info.",
+                "tool_calls": [{"id": "call_1", "type": "function"}],
+            },
+            {"role": "tool", "tool_call_id": "call_1", "content": "Sunny 20C"},
+        ]
+
+        with patch(
+            "google.adk.models.lite_llm.LiteLLMClient.acompletion",
+            new_callable=AsyncMock,
+            return_value="ok",
+        ) as mock_super:
+            result = await client.acompletion(
+                model="cerebras/gpt-oss-120b",
+                messages=original_messages,
+                tools=[],
+            )
+
+        assert result == "ok"
+        sent_messages = mock_super.call_args.kwargs["messages"]
+        assert "reasoning_content" not in sent_messages[2]
+        assert sent_messages[2]["tool_calls"] == [{"id": "call_1", "type": "function"}]
+        # Original caller list/dict must not be mutated
+        assert "reasoning_content" in original_messages[2]
+
+    @pytest.mark.asyncio
+    async def test_preserves_reasoning_content_for_non_cerebras_models(self):
+        client = SanitizingLiteLLMClient()
+        original_messages = [
+            {"role": "user", "content": "Hi"},
+            {
+                "role": "assistant",
+                "content": "Hello",
+                "reasoning_content": "Internal thought",
+            },
+        ]
+
+        with patch(
+            "google.adk.models.lite_llm.LiteLLMClient.acompletion",
+            new_callable=AsyncMock,
+            return_value="ok",
+        ) as mock_super:
+            await client.acompletion(
+                model="openrouter/deepseek/deepseek-r1",
+                messages=original_messages,
+                tools=[],
+            )
+
+        sent_messages = mock_super.call_args.kwargs["messages"]
+        assert sent_messages[1]["reasoning_content"] == "Internal thought"
+
+    def test_build_adk_model_attaches_sanitizing_client_to_litellm(self):
+        model = build_adk_model(["cerebras/gpt-oss-120b"])
+        assert isinstance(model, LiteLlm)
+        assert isinstance(model.llm_client, SanitizingLiteLLMClient)

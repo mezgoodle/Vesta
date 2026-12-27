@@ -298,6 +298,9 @@ async def test_evaluator_litellm_model_via_adk_runner() -> None:
     assert result.tools_called[0].name == "get_weather_info"
     assert result.tools_called[0].args == {"city": "Kyiv", "days": 3}
     assert captured["agent"].model.model == "cerebras/gpt-oss-120b"
+    from app.agents.common import SanitizingLiteLLMClient
+
+    assert isinstance(captured["agent"].model.llm_client, SanitizingLiteLLMClient)
 
 
 def test_evaluator_accepts_openai_api_key_only(monkeypatch: Any) -> None:

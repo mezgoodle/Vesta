@@ -8,7 +8,7 @@ import warnings
 
 from google.adk.models import BaseLlm, FallbackModel
 from google.adk.models.google_llm import Gemini
-from google.adk.models.lite_llm import LiteLlm
+from google.adk.models.lite_llm import LiteLlm, LiteLLMClient
 from google.genai.types import (
     GenerateContentConfig,
     HttpOptions,
@@ -263,6 +263,97 @@ def resolve_model_candidates(
     return candidates
 
 
+def _is_cerebras_model(model: Any, custom_llm_provider: Any = None) -> bool:
+    """Return True if the request targets Cerebras via model prefix or provider."""
+    if isinstance(custom_llm_provider, str) and (
+        custom_llm_provider.strip().lower() == "cerebras"
+    ):
+        return True
+    return isinstance(model, str) and model.strip().lower().startswith("cerebras/")
+
+
+def _sanitize_messages_for_provider(
+    model: Any,
+    messages: Any,
+    custom_llm_provider: Any = None,
+) -> Any:
+    """Strip message fields unsupported by specific LiteLLM providers.
+
+    Google ADK strips ``reasoning_content`` for Groq but not for Cerebras,
+    causing Cerebras to reject multi-turn tool-call histories with HTTP 400
+    (``property 'messages.N.assistant.reasoning_content' is unsupported``).
+    """
+    if not isinstance(messages, list) or not _is_cerebras_model(
+        model, custom_llm_provider
+    ):
+        return messages
+
+    sanitized: list[Any] = []
+    for msg in messages:
+        if isinstance(msg, dict) and "reasoning_content" in msg:
+            sanitized.append(
+                {k: v for k, v in msg.items() if k != "reasoning_content"}
+            )
+        else:
+            sanitized.append(msg)
+    return sanitized
+
+
+class SanitizingLiteLLMClient(LiteLLMClient):
+    """LiteLLM client wrapper that strips provider-unsupported message fields."""
+
+    async def acompletion(
+        self,
+        model: Any,
+        messages: Any,
+        tools: Any,
+        **kwargs: Any,
+    ) -> Any:
+        clean_messages = _sanitize_messages_for_provider(
+            model, messages, kwargs.get("custom_llm_provider")
+        )
+        return await super().acompletion(
+            model=model,
+            messages=clean_messages,
+            tools=tools,
+            **kwargs,
+        )
+
+    def completion(
+        self,
+        model: Any,
+        messages: Any,
+        tools: Any,
+        stream: bool = False,
+        **kwargs: Any,
+    ) -> Any:
+        clean_messages = _sanitize_messages_for_provider(
+            model, messages, kwargs.get("custom_llm_provider")
+        )
+        return super().completion(
+            model=model,
+            messages=clean_messages,
+            tools=tools,
+            stream=stream,
+            **kwargs,
+        )
+
+
+def build_litellm_instance(
+    model_id: str,
+    timeout: float = 25.0,
+    num_retries: int = 1,
+) -> LiteLlm:
+    """Create a ``LiteLlm`` instance with provider-safe message sanitization."""
+    return LiteLlm(
+        model=model_id,
+        llm_client=SanitizingLiteLLMClient(),
+        drop_params=True,
+        timeout=timeout,
+        num_retries=num_retries,
+    )
+
+
 def _build_gemini_instance(
     model_id: str,
     thinking_budget: int | None,
@@ -307,9 +398,8 @@ def build_adk_model(
             )
         else:
             instances.append(
-                LiteLlm(
-                    model=model_id,
-                    drop_params=True,
+                build_litellm_instance(
+                    model_id=model_id,
                     timeout=timeout,
                     num_retries=1,
                 )
