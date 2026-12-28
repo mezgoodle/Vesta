@@ -421,6 +421,32 @@ class TestBuildSystemInstruction:
         assert "User's Location: Odesa (default for weather)." in result
         assert "default location (Odesa)" in result
 
+    @pytest.mark.asyncio
+    async def test_get_user_city_uses_savepoint_and_preserves_outer_transaction(self) -> None:
+        """A failing SELECT inside _get_user_city must roll back only its savepoint."""
+        from sqlalchemy import text
+        from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+
+        from app.services.gemini_tools import _get_user_city
+
+        engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+        session_factory = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+        try:
+            async with session_factory() as session:
+                await session.execute(text("CREATE TABLE demo (id INTEGER PRIMARY KEY, val TEXT)"))
+                await session.execute(text("INSERT INTO demo (id, val) VALUES (1, 'before')"))
+
+                # 'users' table does not exist in this in-memory DB, so the SELECT raises
+                city = await _get_user_city(session, user_id=42)
+                assert city is None
+
+                # Outer transaction must still be usable for subsequent inserts/queries
+                await session.execute(text("INSERT INTO demo (id, val) VALUES (2, 'after')"))
+                rows = (await session.execute(text("SELECT val FROM demo ORDER BY id"))).scalars().all()
+                assert rows == ["before", "after"]
+        finally:
+            await engine.dispose()
+
 
 class TestFlattenTools:
     def test_flatten_tools_returns_all_13_tools(self, tools):

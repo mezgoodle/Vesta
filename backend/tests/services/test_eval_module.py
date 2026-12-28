@@ -67,11 +67,15 @@ async def test_mock_tools_execution():
     tools = create_mock_tools(on_tool_call=on_call)
     assert len(tools) >= 10
 
-    # Test weather mock tool
+    # Test weather mock tool (explicit city and omitted default city)
     weather_tool = next(t for t in tools if t.__name__ == "get_weather_info")
     weather_res = await weather_tool(city="Kyiv", days=3)
     assert "Current weather in Kyiv" in weather_res
     assert ("get_weather_info", {"city": "Kyiv", "days": 3}) in recorded_calls
+
+    default_weather_res = await weather_tool(days=1)
+    assert "Current weather in Kyiv" in default_weather_res
+    assert ("get_weather_info", {"city": "Kyiv", "days": 1}) in recorded_calls
 
     # Test calendar events mock tool
     calendar_tool = next(t for t in tools if t.__name__ == "get_calendar_events")
@@ -313,9 +317,10 @@ def test_evaluator_accepts_openai_api_key_only(monkeypatch: Any) -> None:
         "CEREBRAS_API_KEY",
         "GROQ_API_KEY",
         "OPENROUTER_API_KEY",
-        "OPENAI_API_KEY",
     ):
         monkeypatch.delenv(key, raising=False)
+    # Register cleanup for OPENAI_API_KEY before sync_provider_env_vars writes to os.environ
+    monkeypatch.setenv("OPENAI_API_KEY", "")
 
     fake_settings = MagicMock(
         GOOGLE_API_KEY="",
@@ -330,7 +335,7 @@ def test_evaluator_accepts_openai_api_key_only(monkeypatch: Any) -> None:
         assert os.environ.get("OPENAI_API_KEY") == "sk-real-openai-key"
 
     # Default placeholder "test-key" must not be bridged into process env
-    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.setenv("OPENAI_API_KEY", "")
     from app.agents.common import sync_provider_env_vars
 
     fake_placeholder_settings = MagicMock(
@@ -341,7 +346,7 @@ def test_evaluator_accepts_openai_api_key_only(monkeypatch: Any) -> None:
         OPENAI_API_KEY="test-key",
     )
     sync_provider_env_vars(fake_placeholder_settings)
-    assert "OPENAI_API_KEY" not in os.environ
+    assert os.environ.get("OPENAI_API_KEY") == ""
 
 
 async def test_evaluator_litellm_rejects_terminal_error_event() -> None:

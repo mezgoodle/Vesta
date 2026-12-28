@@ -36,9 +36,20 @@ logger = logging.getLogger(__name__)
 
 
 async def _get_user_city(db: AsyncSession, user_id: int) -> str | None:
-    """Fetch the user's saved default city from the users table, if set."""
+    """Fetch the user's saved default city from the users table, if set.
+
+    Runs inside a SAVEPOINT (``begin_nested``) when given a real SQLAlchemy
+    ``AsyncSession`` so any DB error rolls back only the nested savepoint and
+    never poisons the caller's outer transaction.
+    """
     try:
-        result = await db.execute(select(User.city_name).where(User.id == user_id))
+        if isinstance(db, AsyncSession):
+            async with db.begin_nested():
+                result = await db.execute(
+                    select(User.city_name).where(User.id == user_id)
+                )
+        else:
+            result = await db.execute(select(User.city_name).where(User.id == user_id))
         city = result.scalar_one_or_none()
         if isinstance(city, str) and city.strip():
             return city.strip()
