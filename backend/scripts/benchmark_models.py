@@ -31,11 +31,9 @@ from app.eval.runner import GeminiModelEvaluator  # noqa: E402
 from app.eval.scenarios import get_standard_eval_scenarios  # noqa: E402
 
 DEFAULT_GEMINI_MODELS = [
-    "gemini-3.7-flash",
-    "gemini-3.6-flash",
-    "gemini-3.5-flash",
     "gemini-3.5-flash-lite",
-    "gemini-3-flash-preview",
+    "gemini-4-helium",
+    "gemini-4-neon",
 ]
 DEFAULT_MODELS = DEFAULT_GEMINI_MODELS
 
