@@ -1,6 +1,10 @@
 import base64
+from html import unescape
+import logging
+import re
 
 from aiogram import F, Router
+from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command
 from aiogram.fsm.context import FSMContext
 from aiogram.types import BufferedInputFile, Message
@@ -16,6 +20,95 @@ from tgbot.states.states import ChatMessage
 router = Router()
 router.message.filter(IsApprovedUserFilter())
 dp.include_router(router)
+
+logger = logging.getLogger(__name__)
+
+TELEGRAM_MAX_MESSAGE_LENGTH = 4096
+_PRE_OR_CODE_RE = re.compile(
+    r"(<pre\b[^>]*>.*?</pre>|<code\b[^>]*>.*?</code>)",
+    flags=re.IGNORECASE | re.DOTALL,
+)
+_HTML_TAG_RE = re.compile(r"</?[A-Za-z][A-Za-z0-9-]*(?:\s[^<>]*)?/?>")
+
+
+def _sanitize_non_code_segment(segment: str) -> str:
+    cleaned = re.sub(r"</?(?:ul|ol)\b[^>]*>", "\n", segment, flags=re.IGNORECASE)
+    cleaned = re.sub(r"<li\b[^>]*>\s*", "• ", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"</li>", "\n", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"<br\s*/?>", "\n", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"<p\b[^>]*>", "", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"</p>", "\n\n", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"<h[1-6]\b[^>]*>", "<b>", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"</h[1-6]>", "</b>\n", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
+    return cleaned
+
+
+def sanitize_telegram_html(text: str) -> str:
+    """Convert common HTML tags unsupported by Telegram into Telegram-safe HTML.
+
+    Telegram HTML supports ``<b>``, ``<i>``, ``<u>``, ``<s>``, ``<code>``,
+    ``<pre>``, ``<a>``, ``<blockquote>``, and ``<tg-spoiler>``, but rejects
+    block/list tags like ``<ul>``, ``<ol>``, ``<li>``, ``<p>``, ``<br>``, and
+    ``<h1>``-``<h6>`` with ``TelegramBadRequest``. Content inside ``<pre>``
+    and ``<code>`` elements is preserved verbatim.
+    """
+    parts = _PRE_OR_CODE_RE.split(text)
+    sanitized_parts = [
+        part if i % 2 == 1 else _sanitize_non_code_segment(part)
+        for i, part in enumerate(parts)
+    ]
+    return "".join(sanitized_parts).strip()
+
+
+def html_to_plain_text(text: str) -> str:
+    """Strip HTML tags safely (preserving comparisons like ``x<5 and y>3``) and unescape entities."""
+    return unescape(_HTML_TAG_RE.sub("", text))
+
+
+def split_telegram_message(
+    text: str, max_length: int = TELEGRAM_MAX_MESSAGE_LENGTH
+) -> list[str]:
+    """Split text into chunks that fit within Telegram's 4096-character limit."""
+    if len(text) <= max_length:
+        return [text]
+
+    chunks: list[str] = []
+    remaining = text
+    while len(remaining) > max_length:
+        split_at = remaining.rfind("\n\n", 0, max_length)
+        if split_at <= 0:
+            split_at = remaining.rfind("\n", 0, max_length)
+        if split_at <= 0:
+            split_at = remaining.rfind(" ", 0, max_length)
+        if split_at <= 0:
+            split_at = max_length
+
+        chunk = remaining[:split_at].rstrip()
+        if chunk:
+            chunks.append(chunk)
+        remaining = remaining[split_at:].lstrip("\n ")
+
+    if remaining:
+        chunks.append(remaining)
+    return chunks
+
+
+async def send_llm_response(message: Message, llm_response: str) -> None:
+    """Send an LLM response to Telegram with HTML sanitization, chunking, and plain-text fallback."""
+    formatted_response = sanitize_telegram_html(llm_response)
+    if len(formatted_response) <= TELEGRAM_MAX_MESSAGE_LENGTH:
+        try:
+            await message.answer(formatted_response)
+            return
+        except TelegramBadRequest as exc:
+            logger.warning(
+                "Telegram rejected HTML response (%s); retrying as plain text", exc
+            )
+
+    plain_text = html_to_plain_text(formatted_response)
+    for chunk in split_telegram_message(plain_text):
+        await message.answer(chunk, parse_mode=None)
 
 
 @router.message(Command("reset"))
@@ -99,7 +192,7 @@ async def _process_llm_request(
         voice = BufferedInputFile(voice_audio, filename="speech.ogg")
         await message.answer_voice(voice)
 
-    await message.answer(llm_response)
+    await send_llm_response(message, llm_response)
 
     session_title = session_title or response.get("session_title")
     session_id = session_id or response.get("session_id")

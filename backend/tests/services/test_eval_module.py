@@ -1,3 +1,4 @@
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 from app.eval.mock_tools import create_mock_tools
@@ -30,6 +31,15 @@ def test_calculate_cost():
     cost_lite = calculate_cost("gemini-3.5-flash-lite-preview", 1_000_000, 1_000_000)
     assert cost_lite == 0.375  # 0.075 + 0.30
 
+    cost_cerebras = calculate_cost("cerebras/gpt-oss-120b", 1_000_000, 1_000_000)
+    assert cost_cerebras == 1.10  # 0.35 + 0.75
+
+    cost_groq = calculate_cost("groq/openai/gpt-oss-120b", 1_000_000, 1_000_000)
+    assert cost_groq == 1.04  # 0.33 + 0.71
+
+    cost_free = calculate_cost("openrouter/meta-llama/llama-3.3-70b:free", 500_000, 500_000)
+    assert cost_free == 0.0
+
 
 def test_scenario_validators():
     """Test argument validation functions."""
@@ -57,11 +67,15 @@ async def test_mock_tools_execution():
     tools = create_mock_tools(on_tool_call=on_call)
     assert len(tools) >= 10
 
-    # Test weather mock tool
+    # Test weather mock tool (explicit city and omitted default city)
     weather_tool = next(t for t in tools if t.__name__ == "get_weather_info")
     weather_res = await weather_tool(city="Kyiv", days=3)
     assert "Current weather in Kyiv" in weather_res
     assert ("get_weather_info", {"city": "Kyiv", "days": 3}) in recorded_calls
+
+    default_weather_res = await weather_tool(days=1)
+    assert "Current weather in Kyiv" in default_weather_res
+    assert ("get_weather_info", {"city": "Kyiv", "days": 1}) in recorded_calls
 
     # Test calendar events mock tool
     calendar_tool = next(t for t in tools if t.__name__ == "get_calendar_events")
@@ -220,3 +234,224 @@ def test_generate_markdown_report():
     assert "# 📊 Gemini Models E2E Evaluation & Benchmark Report" in report
     assert "gemini-2.5-flash" in report
     assert "100.0%" in report
+
+
+async def test_evaluator_litellm_model_via_adk_runner() -> None:
+    """Test evaluating a LiteLLM model (e.g. Cerebras) via ADK InMemoryRunner."""
+    from collections.abc import AsyncGenerator
+    from typing import Any
+    from unittest.mock import patch
+
+    evaluator = GeminiModelEvaluator(api_key="test_key_fake")
+
+    mock_session = MagicMock()
+    mock_session.id = "eval-session-1"
+
+    mock_event_text = MagicMock()
+    mock_event_text.is_final_response.return_value = True
+    mock_event_text.error_code = None
+    mock_event_text.error_message = None
+    mock_event_text.usage_metadata = MagicMock(
+        prompt_token_count=150,
+        candidates_token_count=40,
+        total_token_count=190,
+    )
+    mock_part = MagicMock()
+    mock_part.text = "Sunny in Kyiv, 22°C."
+    mock_event_text.content = MagicMock(parts=[mock_part])
+
+    captured: dict[str, Any] = {}
+
+    def fake_runner_init(agent: Any, app_name: str) -> MagicMock:
+        captured["agent"] = agent
+        captured["app_name"] = app_name
+        runner = MagicMock()
+        runner.session_service = AsyncMock()
+        runner.session_service.create_session = AsyncMock(return_value=mock_session)
+
+        async def fake_run_async(**kwargs: Any) -> AsyncGenerator[MagicMock, None]:
+            weather_tool = next(
+                t for t in agent.tools if getattr(t, "__name__", "") == "get_weather_info"
+            )
+            await weather_tool(city="Kyiv", days=3)
+            yield mock_event_text
+
+        runner.run_async = fake_run_async
+        return runner
+
+    test_case = EvalTestCase(
+        name="test_cerebras_weather",
+        prompt="Яка погода в Києві?",
+        expected_tools=["get_weather_info"],
+        tool_arg_validators={"get_weather_info": _validate_weather_args},
+        expected_content_keywords=["Kyiv"],
+    )
+
+    with patch("app.eval.runner.InMemoryRunner", side_effect=fake_runner_init):
+        result = await evaluator.evaluate_single_test_case(
+            model="cerebras/gpt-oss-120b",
+            test_case=test_case,
+        )
+
+    assert result.success is True
+    assert result.model == "cerebras/gpt-oss-120b"
+    assert result.input_tokens == 150
+    assert result.output_tokens == 40
+    assert result.total_tokens == 190
+    assert len(result.tools_called) == 1
+    assert result.tools_called[0].name == "get_weather_info"
+    assert result.tools_called[0].args == {"city": "Kyiv", "days": 3}
+    assert captured["agent"].model.model == "cerebras/gpt-oss-120b"
+    from app.agents.common import SanitizingLiteLLMClient
+
+    assert isinstance(captured["agent"].model.llm_client, SanitizingLiteLLMClient)
+
+
+def test_evaluator_accepts_openai_api_key_only(monkeypatch: Any) -> None:
+    """Evaluator accepts and bridges OPENAI_API_KEY consistent with has_credentials_for_model."""
+    import os
+    from unittest.mock import patch
+
+    for key in (
+        "GOOGLE_API_KEY",
+        "CEREBRAS_API_KEY",
+        "GROQ_API_KEY",
+        "OPENROUTER_API_KEY",
+    ):
+        monkeypatch.delenv(key, raising=False)
+    # Register cleanup for OPENAI_API_KEY before sync_provider_env_vars writes to os.environ
+    monkeypatch.setenv("OPENAI_API_KEY", "")
+
+    fake_settings = MagicMock(
+        GOOGLE_API_KEY="",
+        CEREBRAS_API_KEY="",
+        GROQ_API_KEY="",
+        OPENROUTER_API_KEY="",
+        OPENAI_API_KEY="sk-real-openai-key",
+    )
+    with patch("app.eval.runner.settings", fake_settings):
+        evaluator = GeminiModelEvaluator(api_key=None)
+        assert evaluator.client is None
+        assert os.environ.get("OPENAI_API_KEY") == "sk-real-openai-key"
+
+    # Default placeholder "test-key" must not be bridged into process env
+    monkeypatch.setenv("OPENAI_API_KEY", "")
+    from app.agents.common import sync_provider_env_vars
+
+    fake_placeholder_settings = MagicMock(
+        GOOGLE_API_KEY="",
+        CEREBRAS_API_KEY="",
+        GROQ_API_KEY="",
+        OPENROUTER_API_KEY="",
+        OPENAI_API_KEY="test-key",
+    )
+    sync_provider_env_vars(fake_placeholder_settings)
+    assert os.environ.get("OPENAI_API_KEY") == ""
+
+
+async def test_evaluator_litellm_rejects_terminal_error_event() -> None:
+    """Terminal error_code event fails evaluation even if expected tool already ran."""
+    from collections.abc import AsyncGenerator
+    from typing import Any
+    from unittest.mock import patch
+
+    evaluator = GeminiModelEvaluator(api_key="test_key_fake")
+    mock_session = MagicMock(id="eval-session-err")
+
+    mock_event_err = MagicMock()
+    mock_event_err.is_final_response.return_value = True
+    mock_event_err.error_code = "MAX_TOKENS"
+    mock_event_err.error_message = "Truncated response"
+    mock_event_err.usage_metadata = MagicMock(
+        prompt_token_count=100,
+        candidates_token_count=20,
+        total_token_count=120,
+    )
+    mock_event_err.content = MagicMock(parts=[])
+
+    def fake_runner_init(agent: Any, app_name: str) -> MagicMock:
+        runner = MagicMock()
+        runner.session_service = AsyncMock()
+        runner.session_service.create_session = AsyncMock(return_value=mock_session)
+
+        async def fake_run_async(**kwargs: Any) -> AsyncGenerator[MagicMock, None]:
+            weather_tool = next(
+                t for t in agent.tools if getattr(t, "__name__", "") == "get_weather_info"
+            )
+            await weather_tool(city="Kyiv", days=1)
+            yield mock_event_err
+
+        runner.run_async = fake_run_async
+        return runner
+
+    test_case = EvalTestCase(
+        name="test_terminal_err",
+        prompt="Weather in Kyiv?",
+        expected_tools=["get_weather_info"],
+    )
+
+    with patch("app.eval.runner.InMemoryRunner", side_effect=fake_runner_init):
+        result = await evaluator.evaluate_single_test_case(
+            model="cerebras/gpt-oss-120b",
+            test_case=test_case,
+        )
+
+    assert result.success is False
+    assert result.input_tokens == 100
+    assert result.output_tokens == 20
+    assert result.error_message == "[MAX_TOKENS] Truncated response"
+    assert any("Model Error:" in err for err in result.validation_errors)
+
+
+async def test_evaluator_litellm_preserves_usage_on_mid_run_exception() -> None:
+    """Tokens and estimated cost from earlier turns are preserved when a later turn raises."""
+    from collections.abc import AsyncGenerator
+    from typing import Any
+    from unittest.mock import patch
+
+    evaluator = GeminiModelEvaluator(api_key="test_key_fake")
+    mock_session = MagicMock(id="eval-session-exc")
+
+    mock_event_tool = MagicMock()
+    mock_event_tool.is_final_response.return_value = False
+    mock_event_tool.error_code = None
+    mock_event_tool.error_message = None
+    mock_event_tool.usage_metadata = MagicMock(
+        prompt_token_count=200,
+        candidates_token_count=50,
+        total_token_count=250,
+    )
+    mock_event_tool.content = MagicMock(parts=[])
+
+    def fake_runner_init(agent: Any, app_name: str) -> MagicMock:
+        runner = MagicMock()
+        runner.session_service = AsyncMock()
+        runner.session_service.create_session = AsyncMock(return_value=mock_session)
+
+        async def fake_run_async(**kwargs: Any) -> AsyncGenerator[MagicMock, None]:
+            yield mock_event_tool
+            raise RuntimeError("provider 503")
+
+        runner.run_async = fake_run_async
+        return runner
+
+    test_case = EvalTestCase(
+        name="test_mid_run_exc",
+        prompt="Weather in Kyiv?",
+        expected_tools=["get_weather_info"],
+    )
+
+    with patch("app.eval.runner.InMemoryRunner", side_effect=fake_runner_init):
+        result = await evaluator.evaluate_single_test_case(
+            model="cerebras/gpt-oss-120b",
+            test_case=test_case,
+        )
+
+    assert result.success is False
+    assert result.input_tokens == 200
+    assert result.output_tokens == 50
+    assert result.total_tokens == 250
+    assert result.estimated_cost_usd > 0.0
+    assert result.error_message == "provider 503"
+
+

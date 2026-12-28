@@ -40,6 +40,14 @@ class Settings(BaseSettings):
     GOOGLE_API_KEY: str = ""
     GOOGLE_MODEL_NAME: str = ""
     GEMINI_THINKING_BUDGET: int = 0
+    # LLM / Multi-Provider (ADK + LiteLLM)
+    CEREBRAS_API_KEY: str = ""
+    GROQ_API_KEY: str = ""
+    OPENROUTER_API_KEY: str = ""
+    LLM_PRIMARY_MODEL: str = ""
+    LLM_FALLBACK_MODELS: str = ""
+    LLM_SUMMARY_MODEL: str = ""
+    LLM_REQUEST_TIMEOUT_SECONDS: float = 25.0
     SYSTEM_INSTRUCTION: str = "You are Vesta, a helpful smart home assistant."
     TELEGRAM_HTML_GUIDELINES: str = (
         "--- TELEGRAM HTML FORMATTING RULES ---\n"

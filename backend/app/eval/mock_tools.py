@@ -25,22 +25,24 @@ def create_mock_tools(
         if on_tool_call:
             on_tool_call(name, args)
 
-    async def get_weather_info(city: str, days: int = 7) -> str:
+    async def get_weather_info(city: str = "", days: int = 7) -> str:
         """
         Get the current weather and forecast for a specific city for up to 14 days. Use this for ANY weather-related questions.
 
         CRITICAL: ALWAYS translate the city name to English before calling this tool (e.g., 'Київ' -> 'Kyiv', 'Львів' -> 'Lviv'). Open-Meteo geocoding fails with Cyrillic.
+        If the user does not specify a city, pass an empty string or omit the city parameter to fall back to the default city (Kyiv).
 
         Args:
-            city: The name of the city IN ENGLISH to get weather for (e.g., 'London', 'New York', 'Tokyo', 'Kyiv').
+            city: The name of the city IN ENGLISH to get weather for (e.g., 'London', 'New York', 'Tokyo', 'Kyiv'). Leave empty to use the default city.
             days: Number of days to look ahead for forecast. Default is 7 days, up to 14 days.
 
         Returns:
             A formatted string with current weather and daily forecast.
         """
-        _record("get_weather_info", {"city": city, "days": days})
+        resolved_city = city.strip() if isinstance(city, str) and city.strip() else "Kyiv"
+        _record("get_weather_info", {"city": resolved_city, "days": days})
         return (
-            f"Current weather in {city}: 18.5°C (Condition Code: 1 - Mainly Clear)\n"
+            f"Current weather in {resolved_city}: 18.5°C (Condition Code: 1 - Mainly Clear)\n"
             f"Forecast:\n"
             f"- 2026-08-24: Max 22.0°C, Min 14.0°C, Precip Prob: 10%\n"
             f"- 2026-08-25: Max 24.0°C, Min 15.0°C, Precip Prob: 5%"

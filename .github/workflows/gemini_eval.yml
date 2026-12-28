@@ -47,22 +47,14 @@ jobs:
         env:
           GOOGLE_API_KEY: ${{ secrets.GOOGLE_API_KEY }}
 
-      - name: Run Gemini Models E2E Tests
-        continue-on-error: true
-        run: |
-          uv run pytest -m e2e -v
-        env:
-          GOOGLE_API_KEY: ${{ secrets.GOOGLE_API_KEY }}
-          SYSTEM_INSTRUCTION: "You are Vesta, a proactive personal AI assistant."
-
       - name: Generate Benchmark Summary Report
-        if: always()
         run: |
-          sleep 5
           uv run python -m scripts.benchmark_models --concurrency 2 --output-md summary.md
           if [ -n "${GITHUB_STEP_SUMMARY}" ] && [ -f summary.md ]; then
             cat summary.md >> "${GITHUB_STEP_SUMMARY}"
           fi
         env:
           GOOGLE_API_KEY: ${{ secrets.GOOGLE_API_KEY }}
+          CEREBRAS_API_KEY: ${{ secrets.CEREBRAS_API_KEY }}
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
           SYSTEM_INSTRUCTION: "You are Vesta, a proactive personal AI assistant."

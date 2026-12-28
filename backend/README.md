@@ -82,7 +82,19 @@ This is the backend service for the Vesta Smart Home Assistant, built with FastA
     # Google Services Configuration
     GOOGLE_APPLICATION_CREDENTIALS=path/to/credentials.json
     GOOGLE_API_KEY=your_google_api_key
-    GOOGLE_MODEL_NAME=gemini-pro
+    GOOGLE_MODEL_NAME=gemini-3.5-flash
+
+    # Multi-Provider LLM Configuration (ADK + LiteLLM)
+    # When LLM_PRIMARY_MODEL and LLM_FALLBACK_MODELS are empty, Vesta automatically
+    # builds a free-tier fallback chain using whichever API keys are configured:
+    # Cerebras (gpt-oss-120b, qwen-3.8-27b) -> Groq (openai/gpt-oss-120b, llama-3.3-70b-versatile) -> Gemini
+    CEREBRAS_API_KEY=your_cerebras_api_key
+    GROQ_API_KEY=your_groq_api_key
+    OPENROUTER_API_KEY=your_openrouter_api_key
+    LLM_PRIMARY_MODEL=
+    LLM_FALLBACK_MODELS=
+    LLM_SUMMARY_MODEL=
+    LLM_REQUEST_TIMEOUT_SECONDS=25.0
 
     # Security Configuration
     CRON_SECRET_KEY=your-cron-secret-key
